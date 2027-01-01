@@ -2,7 +2,7 @@
 
 Состояние на 2027-01-01. Несколько наземок (VRX) с одним бортом (VTX), Open8030 на обеих сторонах.
 
-- Код: `/home/savage21/WS/Open8030-slots`, ветка `logical-slots`, от коммита `5a9a78e` репозитория https://github.com/gehee/Open8030. **Коммита нет.**
+- Код: `/home/savage21/WS/Open8030-slots`, ветка `logical-slots`, от коммита `5a9a78e` репозитория https://github.com/gehee/Open8030. Сохранено в https://github.com/IsMannishboy/multi-vrx, ветка `main`.
 - Проверено только в программной модели: 82 набора тестов прошивки и тесты утилит. **На железе не запускалось. Летать нельзя.**
 
 ## 1. Идея
