@@ -129,7 +129,7 @@ int ar_dev_idle_evaluate(const struct ar_dev_idle_config *config,
 	if (pairing < 0) { return AR_DEV_PAIRING; }
 	unsigned position = local_position(config, control);
 	if (!pairing) {
-		if (position != 0) { return AR_DEV_LOCAL_POSITION; }
+		if (config->slot_bitmap == 1 && !config->any_slot ? position != 0 : position >= 8) { return AR_DEV_LOCAL_POSITION; }
 		unsigned found = !memcmp(config->configured_peer, control->peer, 4);
 		for (size_t i = 0; !found && i < config->candidate_count; i++) {
 			found = !memcmp(config->candidates[i], control->peer, 4);
@@ -148,6 +148,10 @@ int ar_dev_idle_evaluate(const struct ar_dev_idle_config *config,
 	}
 	if (slot == 8) { return AR_DEV_NO_SLOT; }
 	unsigned selected = config->mode ? 8 : 0;
+	if (!config->mode && (config->slot_bitmap != 1 || config->any_slot)) {
+		selected = slot = config->own_slot;
+		if (slot >= 8 || !(config->slot_bitmap & (1u << slot)) || (control->slots[slot] & 7) != 1) { return AR_DEV_NO_SLOT; }
+	}
 	if (config->mode == 3) {
 		selected = pairing ? slot : position;
 		if (selected >= 8 || (control->slots[selected] & 7) != 1) { return AR_DEV_NO_SLOT; }

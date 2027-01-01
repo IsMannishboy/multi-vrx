@@ -187,6 +187,15 @@ struct ar_rf_ap_info {
 	uint32_t rearm_late, rearm_halted, rearm_fch, late_frames, halted_seen;
 	/* Stream bytes copied ahead of their pre-encode, and of those sent. */
 	uint32_t staged_bytes, staged_used;
+#ifdef AR_MULTI_SLOTS
+	/* Slot 1: link state, identity, its packets, reports of any
+	 * ground there, logins, connects, drops, login time-outs, measurements
+	 * (end of packet), those with decode errors, the last raw SNR; slot 0
+	 * payloads refused because the packet was not the connected ground's. */
+	uint32_t guest_state; uint8_t guest_ground[4];
+	uint32_t guest_packets, guest_reports, guest_logins, guest_connects, guest_drops, guest_timeouts;
+	uint32_t guest_samples, guest_errors, guest_snr, foreign_payloads;
+#endif
 };
 const struct ar_rf_ap_info *ar_rf_ap_information(void);
 /* The highest MCS the receive policy may ask for (request 0x0c5a0036, one
@@ -451,6 +460,17 @@ int ar_rf_stop_host(void);
 /* Original zero-payload lifecycle group0b: start, stop, init, deinit.
  * Configuration survives stop/deinit; active DMA must quiesce before reuse. */
 int ar_rf_host_control(unsigned operation, size_t payload_length);
+#ifdef AR_MULTI_SLOTS
+#include "ar_slot_report.h"
+/* SBUS on UART1. divisor 0: off. In: frames and errors from the remote
+ * control, and how many went on the air; out: frames to the flight
+ * controller. allowed: this ground may send control now. */
+struct ar_rf_rc_info { uint32_t divisor, in, errors, sent, out, allowed; };
+/* age_ms since the numbers came (UINT32_MAX: never), updates received. */
+struct ar_rf_slot_info { uint32_t version, air, own_slot, age_ms, updates, window_ms, windows; struct ar_slot_report report; struct ar_rf_rc_info rc; };
+const struct ar_rf_slot_info *ar_rf_slot_information(void);
+int ar_rf_host_slot_action(const uint8_t *data, size_t length);
+#endif
 struct ar_rf_lifecycle_info {
 	uint32_t version, state, starts, stops, initializations, deinitializations;
 	uint32_t cancelled_rx, cancelled_tx, last_error, last_change_ms;

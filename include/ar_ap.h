@@ -39,6 +39,7 @@ enum ar_ap_state { AR_AP_IDLE = 0, AR_AP_LOGIN = 1, AR_AP_CONNECTED = 2 };
 struct ar_ap {
 	struct ar_ap_config config;
 	uint8_t state, token, sequence;
+	uint8_t slot;                           /* the slot it serves; 0 unless set after ar_ap_init() */
 	uint8_t ground[4];                      /* the ground being logged in / connected */
 	uint8_t sync[4];
 	uint32_t last_report_ms, login_ms;
@@ -46,6 +47,9 @@ struct ar_ap {
 	uint32_t login_timeouts;                /* logins dropped unacknowledged */
 	uint8_t report_state, report_slot, report_channel, report_value;
 	uint8_t bandwidth_request;              /* last port-0 command 9 code + 1, 0 = none */
+	/* A short visit: a ground connected for hold_ms is dropped (0: no limit). */
+	uint16_t hold_ms;
+	uint32_t connected_ms, limits;
 };
 void ar_ap_init(struct ar_ap *ap, const struct ar_ap_config *config, uint8_t first_token);
 /* Change what the idle broadcast offers (grounds, channel, pairing). A ground
@@ -54,6 +58,13 @@ void ar_ap_configure(struct ar_ap *ap, const struct ar_ap_config *config);
 /* The outband for the next packet. Returns its length, or 0 if `capacity`
  * is too small. Full form while idle and logging in, compact once connected. */
 size_t ar_ap_control(struct ar_ap *ap, uint8_t *out, size_t capacity);
+/* Several slots (each its own ar_ap, `slot` set, tokens differing; slots[0] is
+ * slot 0 and its configuration is broadcast): the full form with every slot's
+ * state. Once a ground is connected and no login is under way, the compact
+ * form with slot 0's token instead, but for every AR_AP_SLOTS_FULL_EVERY-th
+ * packet: only the full form tells of the other slots. */
+#define AR_AP_SLOTS_FULL_EVERY 8
+size_t ar_ap_slots_control(struct ar_ap *const slots[], unsigned count, uint8_t *out, size_t capacity);
 /* A ground's uplink outband (its 16-byte report). Returns 1 if the link state
  * changed, 0 if not, negative if the report is not valid. */
 int ar_ap_report(struct ar_ap *ap, const uint8_t *outband, size_t length, uint32_t now_ms);
@@ -61,6 +72,8 @@ int ar_ap_report(struct ar_ap *ap, const uint8_t *outband, size_t length, uint32
 void ar_ap_command(struct ar_ap *ap, const uint8_t *envelope, size_t length, uint32_t now_ms);
 /* Time-outs. Returns 1 if the ground was dropped. */
 int ar_ap_poll(struct ar_ap *ap, uint32_t now_ms);
+/* ms before the connected ground is dropped (UINT32_MAX: no limit runs). */
+uint32_t ar_ap_hold_left(const struct ar_ap *ap, uint32_t now_ms);
 /* The lookup checksum (ar_mac_crc8_step) over `length` bytes, the byte at
  * index `zero` taken as 0: the full form's own check byte (index 2). Pass an
  * index past the end to take every byte. */

@@ -227,6 +227,20 @@ static void receive(const struct ar_frame *frame, void *context)
 		size_t size = ar_encode(reply, sizeof reply, &response);
 		(void)bus->send(reply, size); return;
 	}
+#ifdef AR_MULTI_SLOTS
+	if (diagnostic_reqid == AR_REQ_RF_SLOT_ACTION && !frame->status) {
+		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
+			.status = ar_rf_host_slot_action(frame->payload, frame->length)};
+		size_t size = ar_encode(reply, sizeof reply, &response);
+		(void)bus->send(reply, size); return;
+	}
+	if (diagnostic_reqid == AR_REQ_RF_SLOT_INFO && !frame->status && !frame->length) {
+		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
+			.payload = (const uint8_t *)ar_rf_slot_information(), .length = sizeof(struct ar_rf_slot_info)};
+		size_t size = ar_encode(reply, sizeof reply, &response);
+		(void)bus->send(reply, size); return;
+	}
+#endif
 	if (diagnostic_reqid == AR_REQ_RF_AP_INFO && !frame->status && !frame->length) {
 		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
 			.payload = (const uint8_t *)ar_rf_ap_information(), .length = sizeof(struct ar_rf_ap_info)};

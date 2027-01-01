@@ -53,17 +53,19 @@ void ar_ap_configure(struct ar_ap *ap, const struct ar_ap_config *config)
 	if (ap->state != AR_AP_IDLE && !served(ap, ap->ground)) { drop(ap); }
 }
 
+static size_t compact(struct ar_ap *ap, uint8_t *out, size_t capacity)
+{
+	if (capacity < 6) { return 0; }
+	out[1] = ap->sequence++; out[2] = ap->token; out[3] = 2; out[4] = ap->config.status; out[5] = 0;
+	out[0] = ar_ap_checksum(out + 1, 5, 99);
+	return 6;
+}
+
 size_t ar_ap_control(struct ar_ap *ap, uint8_t *out, size_t capacity)
 {
 	if (!ap || !out) { return 0; }
 	uint8_t seq = ap->sequence;
-	if (ap->state == AR_AP_CONNECTED) {
-		if (capacity < 6) { return 0; }
-		out[1] = seq; out[2] = ap->token; out[3] = 2; out[4] = ap->config.status; out[5] = 0;
-		out[0] = ar_ap_checksum(out + 1, 5, 99);
-		ap->sequence++;
-		return 6;
-	}
+	if (ap->state == AR_AP_CONNECTED) { return compact(ap, out, capacity); }
 	/* Full form: 32 fixed bytes, then the extensions in bit order. */
 	uint8_t c[200] = {0};
 	size_t n = 32;
@@ -105,6 +107,50 @@ size_t ar_ap_control(struct ar_ap *ap, uint8_t *out, size_t capacity)
 	return n;
 }
 
+size_t ar_ap_slots_control(struct ar_ap *const slots[], unsigned count, uint8_t *out, size_t capacity)
+{
+	if (!slots || !count || count > 8 || !out) { return 0; }
+	for (unsigned i = 0; i < count; i++) { if (!slots[i] || slots[i]->slot != i) { return 0; } }
+	struct ar_ap *first = slots[0];
+	unsigned logins = 0, idle = 0, connected = 0;
+	for (unsigned i = 0; i < count; i++) {
+		logins |= (unsigned)(slots[i]->state == AR_AP_LOGIN) << i; idle |= slots[i]->state == AR_AP_IDLE;
+		connected |= slots[i]->state == AR_AP_CONNECTED;
+	}
+	if (connected && !logins && first->sequence % AR_AP_SLOTS_FULL_EVERY) { return compact(first, out, capacity); }
+	uint8_t c[200] = {0};
+	size_t n = 32;
+	unsigned extensions = 8;
+	c[1] = first->sequence; c[3] = 0x40; c[4] = (uint8_t)((1u << count) - 1);
+	c[6] = c[7] = first->config.channel;
+	memcpy(c + 8, first->config.local, 4);
+	for (unsigned i = 0; i < count; i++) {
+		unsigned record = slots[i]->state == AR_AP_IDLE ? 1u : (unsigned)slots[i]->token << 8 | 5;
+		if (slots[i]->config.pairing) { record |= 8; }
+		c[12 + 2 * i] = (uint8_t)record; c[13 + 2 * i] = (uint8_t)(record >> 8);
+	}
+	if (logins) {
+		extensions |= 1; c[n++] = (uint8_t)logins;
+		for (unsigned i = 0; i < count; i++) {
+			if (!(logins & (1u << i))) { continue; }
+			c[n++] = slots[i]->token; c[n++] = slots[i]->config.login_value;
+			memcpy(c + n, slots[i]->ground, 4); n += 4;
+			memcpy(c + n, slots[i]->sync, 4); n += 4;
+		}
+	}
+	if (idle) {
+		extensions |= 4; c[n++] = first->config.ground_count;
+		for (unsigned i = 0; i < first->config.ground_count; i++) { memcpy(c + n, first->config.grounds[i], 4); n += 4; }
+	}
+	c[n++] = 1; c[n++] = first->config.status;
+	c[28] = (uint8_t)extensions;
+	if (capacity < n) { return 0; }
+	c[0] = (uint8_t)n; c[2] = ar_ap_checksum(c, n, 2);
+	memcpy(out, c, n);
+	first->sequence++;
+	return n;
+}
+
 int ar_ap_report(struct ar_ap *ap, const uint8_t *outband, size_t length, uint32_t now_ms)
 {
 	if (!ap || !outband) { return -22; }
@@ -121,8 +167,8 @@ int ar_ap_report(struct ar_ap *ap, const uint8_t *outband, size_t length, uint32
 	if (ap->state != AR_AP_IDLE) {
 		if (memcmp(identity, ap->ground, 4)) { ap->foreign_reports++; return 0; }
 		ap->last_report_ms = now_ms;
-		if (ap->state == AR_AP_LOGIN && state == 2 && slot == 0) {
-			ap->state = AR_AP_CONNECTED; ap->connects++;
+		if (ap->state == AR_AP_LOGIN && state == 2 && slot == ap->slot) {
+			ap->state = AR_AP_CONNECTED; ap->connects++; ap->connected_ms = now_ms;
 			return 1;
 		}
 		if (ap->state == AR_AP_CONNECTED && state != 2) {
@@ -155,15 +201,27 @@ void ar_ap_command(struct ar_ap *ap, const uint8_t *envelope, size_t length, uin
 		if (ap->state == AR_AP_IDLE) { return; }
 		if (payload[0] != ar_ap_checksum(ap->sync, 4, 99)) { ap->bad_acks++; return; }
 		ap->acks++; ap->last_report_ms = now_ms;
-		if (ap->state == AR_AP_LOGIN) { ap->state = AR_AP_CONNECTED; ap->connects++; }
+		if (ap->state == AR_AP_LOGIN) { ap->state = AR_AP_CONNECTED; ap->connects++; ap->connected_ms = now_ms; }
 	} else if (command == 9 && size == 1 && payload[0] <= 5) {
 		ap->bandwidth_request = (uint8_t)(payload[0] + 1);
 	}
 }
 
+uint32_t ar_ap_hold_left(const struct ar_ap *ap, uint32_t now_ms)
+{
+	if (!ap->hold_ms || ap->state != AR_AP_CONNECTED) { return UINT32_MAX; }
+	uint32_t held = now_ms - ap->connected_ms;
+	return held < ap->hold_ms ? ap->hold_ms - held : 0;
+}
+
 int ar_ap_poll(struct ar_ap *ap, uint32_t now_ms)
 {
-	if (!ap || ap->state == AR_AP_IDLE) { return 0; }
+	if (!ap) { return 0; }
+	if (ap->state == AR_AP_IDLE) { return 0; }
+	if (!ar_ap_hold_left(ap, now_ms)) {
+		drop(ap); ap->limits++;
+		return 1;
+	}
 	/* A login that never completes - a ground that keeps answering state 1
 	 * because its lock check refuses our record, or a stock ground that
 	 * never acknowledges - would hold the slot for as long as it reported:

@@ -14,6 +14,9 @@ struct ar_dev_idle_config {
 	uint8_t pairing_skip[3][4];
 	uint8_t receive_channel, channel_count, mode, slot_bitmap;
 	uint8_t relay, pairing;
+	/* Mode 0 with a slot bitmap other than 1 (Open8030's several slots): the
+	 * slot this ground takes, whatever its place in the served list. */
+	uint8_t own_slot, any_slot;   /* any_slot: so with bitmap 1 too */
 };
 
 enum ar_dev_admission {

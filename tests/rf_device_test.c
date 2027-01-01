@@ -83,8 +83,13 @@ static uint32_t *reg(uint32_t address)
 	registers[used].address = address;
 	return &registers[used++].value;
 }
+/* UART1: bytes waiting to be read, and the line it drives. */
+static uint8_t uart_in[64], uart_line[65536];
+static unsigned uart_waiting, uart_at, uart_sent;
 uint32_t ar_rf_test_read(uint32_t address)
 {
+	if (address == 0x0150207c) { return 2 | (uart_at < uart_waiting ? 8 : 0); }
+	if (address == 0x01502000) { assert(uart_at < uart_waiting); return uart_in[uart_at++]; }
 	if (trace_register_reads && address >= 0x0a110000 && address < 0x0a111000) {
 		assert(register_reads < 256);
 		register_read_addresses[register_reads++] = address;
@@ -135,12 +140,14 @@ void ar_rf_test_write(uint32_t address, uint32_t value)
 	}
 	/* Reject an accidentally enlarged encoded BB offset, rather than treating
 	 * unmapped MMIO as a harmless synthetic register. */
-	assert((address >= 0x0a110000 && address < 0x0a111000) ||
+	assert((address >= 0x01502000 && address < 0x01502080) || address == 0x01a00004 ||
+	    (address >= 0x0a110000 && address < 0x0a111000) ||
 	       (address >= 0x0a104000 && address < 0x0a104204) ||
 	       address == 0x0a1060c8 ||
 	       (address >= 0x0a10a02c && address < 0x0a10a034) || address == 0x0a090140 ||
 	       (address >= 0x00140000 && address < 0x00140300) ||
 	       address == 0xe0800008 || (address >= 0xe0801120 && address < 0xe0801180));
+	if (address == 0x01502000 && *reg(0x0150200c) == 0x1f) { assert(uart_sent < sizeof uart_line); uart_line[uart_sent++] = (uint8_t)value; }
 	*reg(address) = value; writes++;
 	if (emulate_otp && address == 0x00140098) {
 		assert(value < 64); *reg(0x0014009c) = otp_words[value]; *reg(0x001400a4) = 4;

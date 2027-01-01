@@ -89,6 +89,30 @@ class StatusTests(unittest.TestCase):
             vrx_status.request(Connection([]), 1)
 
 
+class SlotTests(unittest.TestCase):
+    def record(self):
+        return (struct.pack('<7I', 5, 0, 1, 12, 3, 500, 3) +
+                bytes([62, 0, 1, 1, 200, 95, 0x82, 1, 199, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 5, 99, 0]) +
+                bytes([2, 60, 0, 255, 1, 2, 3, 4]) + struct.pack('<HHB3x', 3600, 0, 0) +
+                bytes([2, 50, 5, 31, 5, 6, 7, 8]) + struct.pack('<HHB3x', 360, 3600, 2) + bytes(96) + struct.pack('<6I', 250, 9, 1, 7, 0, 1))
+
+    def test_record(self):
+        result = vrx_status.parse_slots(self.record())
+        a, b = result['slots']
+        self.assertEqual((a['ground'], a['air_hears_it']['snr_db'], a['active'], a['it_hears_air']), ('01:02:03:04', 20.0, True, None))
+        self.assertEqual(b['air_hears_it'], {'snr_db': 10.0, 'packets': 50, 'errors': 5, 'frames': 62})
+        self.assertEqual((b['it_hears_air'], b['seconds_left']), ({'snr_db': 20.0, 'lost_percent': 2}, 3.1))
+        self.assertEqual((result['in_control'], result['uplink_windows'], result['own_slot']), ('01:02:03:04', 3, 1))
+        self.assertEqual(result['request'], {'phase': 'asking', 'slot': 1, 'seconds_left': 9.5})
+        self.assertEqual(result['sbus'], {'uart_on': True, 'frames_from_remote': 9, 'errors': 1, 'frames_sent': 7, 'may_send': True})
+        self.assertEqual(result['rc_mismatch'], {'problems': ['arm switch differs', 'stick too far off'], 'channel': 5, 'difference_percent': 99})
+        self.assertEqual(result['last_request'], {'outcome': 'refused', 'slot': 1, 'automatic': True})
+
+    def test_wrong_length_rejected(self):
+        with self.assertRaises(ValueError):
+            vrx_status.parse_slots(self.record()[:-1])
+
+
 class PackageTests(unittest.TestCase):
     def test_existing_output_preserved(self):
         with tempfile.TemporaryDirectory() as directory:

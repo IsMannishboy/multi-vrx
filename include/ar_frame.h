@@ -62,6 +62,13 @@
  * not 0x37, steady latency on branch bw40-smooth (kestrel-gnd sends it);
  * the reply is {in use, count}. */
 #define AR_REQ_RF_LINK_PROFILE UINT32_C(0x0c5a0038)
+/* Several-slot builds: how the air unit hears each slot's ground, as
+ * broadcast (struct ar_rf_slot_info), on either end. */
+#define AR_REQ_RF_SLOT_INFO UINT32_C(0x0c5a0039)
+/* ... and a ground's pilot: 1 byte, enum ar_switch_action (1 request control,
+ * 2 cancel that, 3 accept or 4 refuse another's request). */
+#define AR_REQ_RF_SLOT_ACTION UINT32_C(0x0c5a003a)
+#define AR_DAEMON_SLOT_ACTION UINT32_C(0x025a003a)
 /* Project-only read diagnostics through the original Linux daemon. Its
  * 0x4030d0 dispatcher consumes group 0x0c locally; group 0x01 is forwarded.
  * These aliases are not vendor commands. Never alias configuration/start. */
@@ -71,10 +78,16 @@
 static inline uint32_t ar_diagnostic_request_id(uint32_t request)
 {
 	if (request == AR_DAEMON_MCS_CEILING) { return AR_REQ_RF_MCS_CEILING; }
+#ifdef AR_MULTI_SLOTS
+	if (request == AR_DAEMON_SLOT_ACTION) { return AR_REQ_RF_SLOT_ACTION; }
+#endif
 	if ((request & UINT32_C(0xffff0000)) == AR_DAEMON_DIAGNOSTIC_BASE) {
 		switch (request & 0xffff) {
 		case 0: case 0x17: case 0x1a: case 0x1b: case 0x1c: case 0x1d:
 		case 0x1e: case 0x1f: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28: case 0x29: case 0x2a: case 0x2b:
+#ifdef AR_MULTI_SLOTS
+		case 0x39:
+#endif
 		case 0x32: /* Read-only AP counters through the stock Linux daemon. */
 			return UINT32_C(0x0c5a0000) | (request & 0xffff);
 		default: break;

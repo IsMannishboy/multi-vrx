@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Host transport and session controls for the tested Ascent VRX."""
 import json
+import math
 import hashlib
 import re
 import shlex
@@ -51,27 +52,89 @@ def request(connection, opcode, work=0, payload=b""):
             "rpc_round_trip_ms": (time.monotonic() - started) * 1000}, data
 
 
+def select(connection):
+    """The radio's work ID, selected, once Open8030 has identified itself."""
+    response, _ = request(connection, 0x0a000005)
+    if response['status'] != 0:
+        raise ValueError('Daemon initialization failed')
+    response, devices = request(connection, 0x0a000000)
+    if response['status'] < 0 or len(devices) < 4 or len(devices) % 4:
+        raise ValueError('No selectable radio work ID')
+    work = struct.unpack_from('<I', devices)[0]
+    response, _ = request(connection, 0x0a000001, work)
+    if response['status'] < 0:
+        raise ValueError('Radio selection failed')
+    response, identity = request(connection, 0x015a0000, work)
+    if response['status'] != 0 or not identity.startswith(b'ar8030-zephyr/'):
+        raise ValueError('Replacement firmware identity not confirmed')
+    return work, identity
+
+
 def check(host, port=50000):
     with socket.create_connection((host, port), timeout=3) as connection:
-        response, _ = request(connection, 0x0a000005)
-        if response['status'] != 0:
-            raise ValueError('Daemon initialization failed')
-        response, devices = request(connection, 0x0a000000)
-        if response['status'] < 0 or len(devices) < 4 or len(devices) % 4:
-            raise ValueError('No selectable radio work ID')
-        work = struct.unpack_from('<I', devices)[0]
-        response, _ = request(connection, 0x0a000001, work)
-        if response['status'] < 0:
-            raise ValueError('Radio selection failed')
-        response, identity = request(connection, 0x015a0000, work)
-        if response['status'] != 0 or not identity.startswith(b'ar8030-zephyr/'):
-            raise ValueError('Replacement firmware identity not confirmed')
+        work, identity = select(connection)
         response, status = request(connection, 0x01000000, work, b'\xff\x3f')
         if response['status'] != 0 or len(status) != 300 or status[252] != 2:
             raise ValueError('Replacement firmware is not RF-linked')
         return {'identity': identity.rstrip(b'\0').decode('ascii'),
                 'link_state': status[252], 'video_verified': False}
 
+
+OUTCOMES = (None, 'kept', 'refused', 'no answer', 'cancelled', 'given back', 'breaks in its link', 'control differs')
+RC_FAULTS = ('no control sent', 'failsafe', 'arm switch differs', 'stick too far off', 'switch differs')
+ACTIONS = {'request': 1, 'cancel': 2, 'accept': 3, 'refuse': 4, 'visit': 5}
+
+
+def snr_db(raw):
+    return round(10 * math.log10(raw / 36), 1) if raw else None
+
+
+def parse_slots(data):
+    """struct ar_rf_slot_info: who is in control, who asks, and every link."""
+    if len(data) != 204:
+        raise ValueError('Unexpected slot record length')
+    version, air, own, age, updates, window, windows = struct.unpack_from('<7I', data)
+    if version != 5:
+        raise ValueError('Unknown slot record version')
+    frames, active, phase, asking, sequence, remaining, outcome, outcome_slot, _ = data[28:37]
+    owner, slots = data[40:44], []
+    divisor, rc_in, rc_errors, rc_sent, rc_out, rc_allowed = struct.unpack_from('<6I', data, 180)
+    faults, channel, difference = data[48:51]
+    for i in range(8):
+        state, samples, errors, left, ground, snr, down, lost = struct.unpack_from('<4B4sHHB', data, 52 + 16 * i)
+        if not state:
+            continue
+        slots.append({'slot': i, 'state': {1: 'login', 2: 'connected'}.get(state, state),
+                      'active': i == active, 'ground': ground.hex(':'),
+                      'air_hears_it': {'snr_db': snr_db(snr) if samples else None, 'packets': samples,
+                                       'errors': errors, 'frames': frames},
+                      'it_hears_air': {'snr_db': snr_db(down), 'lost_percent': lost} if down else None,
+                      'seconds_left': None if left == 255 else left / 10})
+    return {'air_unit': bool(air), 'own_slot': None if own == 255 else own,
+            'age_ms': None if age == 0xffffffff else age, 'window_ms': window, 'uplink_windows': windows,
+            'in_control': owner.hex(':') if any(owner) else None, 'slots': slots,
+            'sbus': {'uart_on': bool(divisor), **({'frames_to_flight_controller': rc_out} if air else
+                     {'frames_from_remote': rc_in, 'errors': rc_errors, 'frames_sent': rc_sent, 'may_send': bool(rc_allowed)})},
+            'rc_mismatch': {'problems': [name for i, name in enumerate(RC_FAULTS) if faults >> i & 1],
+                            'channel': channel or None, 'difference_percent': difference if channel else None} if faults else None,
+            'request': {'phase': {1: 'asking', 2: 'checking', 3: 'trial'}.get(phase, phase), 'slot': asking,
+                        'seconds_left': remaining / 10} if phase else None,
+            'last_request': {'outcome': OUTCOMES[outcome & 127] if outcome & 127 < len(OUTCOMES) else outcome,
+                             'slot': outcome_slot, 'automatic': bool(outcome & 128)} if outcome else None}
+
+
+def slots(host, action=None, port=50000):
+    with socket.create_connection((host, port), timeout=3) as connection:
+        work, _ = select(connection)
+        if action:
+            response, _ = request(connection, 0x025a003a, work, bytes([ACTIONS[action]]))
+            if response['status'] != 0:
+                raise ValueError({-16: 'Already in control, a request is under way, or no air unit heard',
+                                  -2: 'No such request now'}.get(response['status'], 'Not a several-slot ground'))
+        response, data = request(connection, 0x015a0039, work)
+        if response['status'] != 0:
+            raise ValueError('No slot report: not a several-slot build')
+        return parse_slots(data)
 
 
 ROOT = Path(__file__).resolve().parents[1]

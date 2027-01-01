@@ -10,6 +10,7 @@ TESTS = {
     'copy': ('', [], []),
     'frame': ('frame dispatch', [], []),
     'command': ('command', [], []),
+    'slot_frame': ('slot_frame command', [], []),
     'scan': ('scan', [], []),
     'scan_scores': ('scan_scores', [], []),
     'catalog': ('catalog scan', [], []),
@@ -79,7 +80,14 @@ TESTS = {
     'sfdp': ('sfdp', [], []),
     'factory_storage': ('flash flash_spi sfdp factory power_config power json', [], ['-lz']),
     'boot': ('boot config json power_config power dev_mcs factory flash_spi sfdp flash', [], []),
-    'rf_device': ('rf_device ap ap_hop pwr_auto dev_width frame_stamp mac dev binding dev_tx dev_mcs tx_mcs interleaver tx_irq fch_monitor channel_monitor power power_control ap_time command scan scan_scores tune phy_control phy_receive socket_rx', ['AR_RF_SIMULATED'], []),
+    'slot_switch': ('slot_switch ap mac', [], []),
+    'rc': ('rc', [], []),
+    'rc_uart': ('rc_uart rc', [], []),
+    'slot_report': ('slot_report slot_switch rc rc_uart ap mac', [], []),
+    'ap_slots': ('ap mac dev dev_tx', [], []),
+    'rf_device': ('rf_device slot_frame slot_report slot_switch rc rc_uart ap ap_hop pwr_auto dev_width frame_stamp mac dev binding dev_tx dev_mcs tx_mcs interleaver tx_irq fch_monitor channel_monitor power power_control ap_time command scan scan_scores tune phy_control phy_receive socket_rx', ['AR_RF_SIMULATED'], []),
+    'rf_slots': ('rf_device slot_frame slot_report slot_switch rc rc_uart ap ap_hop pwr_auto dev_width frame_stamp mac dev binding dev_tx dev_mcs tx_mcs interleaver tx_irq fch_monitor channel_monitor power power_control ap_time command scan scan_scores tune phy_control phy_receive socket_rx', ['AR_RF_SIMULATED', 'AR_MULTI_SLOTS'], []),
+    'rf_guest': ('rf_device slot_frame slot_report slot_switch rc rc_uart ap ap_hop pwr_auto dev_width frame_stamp mac dev binding dev_tx dev_mcs tx_mcs interleaver tx_irq fch_monitor channel_monitor power power_control ap_time command scan scan_scores tune phy_control phy_receive socket_rx', ['AR_RF_SIMULATED', 'AR_MULTI_SLOTS', 'TEST_SLOT=2'], []),
     'bootstrap': ('', ['AR_BOOTSTRAP_SIMULATED'], []),
 }
 

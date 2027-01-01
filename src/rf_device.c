@@ -18,6 +18,28 @@
 #include "ar_scan.h"
 #include "ar_scan_scores.h"
 #include "ar_pwr_auto.h"
+#include "ar_slot_frame.h"
+/* Several uplink slots (AR_MULTI_SLOTS, bench builds only, every radio on the
+ * link alike): up to eight grounds at once, each in an uplink window of its
+ * own. The air unit opens windows as they are needed - those in use and one
+ * free - always 0, 1, 2 ... without a gap, so a change only adds or drops
+ * windows at the frame's end and never moves a connected ground's. It counts
+ * every change down in its headers (command 8, sub-type SLOTS_COMMAND) and all
+ * take the new frame at the same IRQ 5, as a width switch. Windows are those
+ * of stock's short frame. The link stays at 5 MHz on its first channel. */
+#ifdef AR_MULTI_SLOTS
+#define AR_SLOTS 1
+#else
+#define AR_SLOTS 0
+#endif
+#define SLOT_TICKS 0x07a3u          /* stock's short uplink window, 1251 us */
+#define SLOTS_COMMAND 9u
+#define SLOTS_COMMAND_LIFE 10u
+#define NO_SLOT 255u
+/* A visit to be measured, without a request for control. */
+#ifndef AR_GUEST_HOLD_MS
+#define AR_GUEST_HOLD_MS 5000
+#endif
 #include "ar_tune.h"
 #include "ar_power_control.h"
 #include "ar_tx_mcs.h"
@@ -85,6 +107,8 @@ static void link_event(unsigned current, unsigned previous)
 	const uint8_t data[] = {0, current, previous};
 	publish_event(0, data, sizeof data);
 }
+/* A DEV's own link, which with several slots is not what the host sees. */
+static void dev_link_event(unsigned current, unsigned previous);
 static void mcs_event(unsigned direction, unsigned current, unsigned previous)
 {
 	/* 0x21f8be: DEV host slot0, direction0=TX/1=RX. */
@@ -166,6 +190,21 @@ static uint8_t ap_channels[AR_RF_MAX_CHANNELS * 4];
 static unsigned ap_channel_count, ap_channel_start;
 static uint32_t ap_chan_pending, ap_chan_at_sweep, ap_chan_hop, ap_chan_deadline_ms;
 static struct ar_ap ap_link;            /* the AP link (defined with its code below) */
+#if AR_SLOTS
+static struct ar_ap ap_more[AR_SWITCH_SLOTS - 1];      /* slots 1 to 7 */
+static struct ar_ap *const ap_slots[AR_SWITCH_SLOTS] = {&ap_link, &ap_more[0], &ap_more[1], &ap_more[2],
+	&ap_more[3], &ap_more[4], &ap_more[5], &ap_more[6]};
+/* Uplink windows in the frame; the count being announced (0: none is), and
+ * the one to take at the next IRQ 5. */
+static unsigned ap_windows = 1, ap_windows_next, ap_windows_at_sweep;
+static unsigned ap_on(void)
+{
+	for (unsigned i = 0; i < AR_SWITCH_SLOTS; i++) { if (ap_slots[i]->state == AR_AP_CONNECTED) { return 1; } }
+	return 0;
+}
+#else
+static unsigned ap_on(void) { return ap_link.state == AR_AP_CONNECTED; }
+#endif
 static void ap_retune(unsigned index);
 static int ap_host_channel(const uint8_t *payload, size_t length);
 static void ap_up_measure(uint32_t status);
@@ -598,6 +637,38 @@ void ar_rf_set_payload_callback(ar_rf_payload_callback callback, void *context)
 static unsigned dev_active;
 static void dev_mcs_apply(unsigned action);
 static uint32_t dev_frame_microseconds(void);
+static void guest_identity(void);
+#if AR_SLOTS
+static void ap_slot_receive(unsigned slot, const struct ar_mac_frame *frame);
+static struct ar_rf_slot_info slot_info = {.version = 5, .own_slot = NO_SLOT, .window_ms = AR_SLOT_REPORT_WINDOW_MS};
+static uint32_t slot_info_ms;
+static int build_commands(void);
+static unsigned dev_slots_hear(const struct ar_dev_control *control);
+static void dev_invalidate(void);
+static void dev_slots_login(const struct ar_dev_control *control);
+/* The frame this ground runs or is about to: its windows, and its own. */
+static struct { uint8_t bitmap, own, due, wrong; uint64_t ticks; } dev_slots = {.bitmap = 1};
+/* Watching: our air unit's broadcast is being received, in a slot or not. Its
+ * data goes to the host and the host sees a link, which slots come and go
+ * under; over once nothing was received for DEV_WATCH_MS. */
+#define DEV_WATCH_MS 1000u
+static struct { uint8_t on, fresh; uint32_t heard, starts; } dev_watch;
+static unsigned dev_watching(void) { return dev_watch.on; }
+/* This ground is in control: it alone asks for the broadcast's MCS and power.
+ */
+#include "ar_rc_uart.h"
+static struct ar_rc_uart rc_uart;
+#ifdef AR_RF_SIMULATED
+const uint8_t *ar_rf_test_ground_packet;
+#endif
+/* A ground's control goes up from its request on, and stays on the air until
+ * the matter is settled; a visit to be measured is silent. */
+static struct { uint8_t on, run; uint32_t taken; } dev_rc;
+static unsigned dev_steers(void) { return slot_info.updates && receiver.dev_state == 2 && slot_info.report.active == receiver.assigned_slot; }
+#else
+static unsigned dev_steers(void) { return 1; }
+static unsigned dev_watching(void) { return 0; }
+#endif
 
 #ifdef AR_RF_SIMULATED
 extern uint32_t ar_rf_test_read(uint32_t address);
@@ -1363,7 +1434,8 @@ static void bandwidth_poll(void)
 	 * the next request undid it (bench: tens of switches in 5 s). */
 	unsigned switching = bw_settle_step || bw_at_sweep || bw_due_code;
 	if (bw_state == 2 && !switching) { bw_state = 0; bw_info.requests = 0; }
-	if (bw_automatic && bw_state == 0 && !bw_precap && dev_active && receiver.dev_state == 2 && receiver.assigned_slot == 0 &&
+	if (AR_SLOTS) { bw_target = bw_code; frame_want = frame_request = 0; }
+	if (!AR_SLOTS && bw_automatic && bw_state == 0 && !bw_precap && dev_active && receiver.dev_state == 2 && receiver.assigned_slot == 0 &&
 	    !switching && dev_mcs.current < dev_mcs.config.count) {
 		/* A stock AP drops and re-forms the link at every step to or from
 		 * 40 MHz: up to 20 until a frame stamp says the AP is Open8030 (one
@@ -1598,7 +1670,7 @@ static void sync_receive(const uint8_t control[7])
 		 * our link: a stamp from another AP on the channel (a second
 		 * Open8030 air unit, or one heard during the search) would give the
 		 * host a clock that is not this link's. */
-		if (dev_active && receiver.dev_state == 2 &&
+		if (((dev_active && receiver.dev_state == 2) || dev_watching()) &&
 		    ((control[2] >> 1) & 7) == 4 && control[0] == ar_phy_control_checksum(control)) {
 			const uint64_t us = control[3] | (uint64_t)control[4] << 8 | (uint64_t)control[5] << 16 |
 				(uint64_t)(control[6] & 15) << 24 | (uint64_t)(control[1] >> 4) << 28;
@@ -1608,7 +1680,7 @@ static void sync_receive(const uint8_t control[7])
 	}
 	if ((control[1] & 15) == AR_PHY_RETRIES) {
 		/* Open8030's resend map: the AP's last 12 frames (on our link, checked). */
-		if (dev_active && receiver.dev_state == 2 && fstamp.frames &&
+		if (((dev_active && receiver.dev_state == 2) || dev_watching()) && fstamp.frames &&
 		    ((control[2] >> 1) & 7) == 4 && control[0] == ar_phy_control_checksum(control)) {
 			const uint32_t map = control[3] | (uint32_t)control[4] << 8 | (uint32_t)control[5] << 16;
 			const uint8_t index = (uint8_t)((control[6] & 15) | (control[1] >> 4) << 4);
@@ -1638,6 +1710,21 @@ static void sync_receive(const uint8_t control[7])
 		}
 		return;
 	}
+#if AR_SLOTS
+	/* Command 3 sets slot 0's uplink MCS, no other's. */
+	if ((control[1] & 15) == 3 && receiver.assigned_slot) { return; }
+	if ((control[1] & 15) == 8 && (control[3] & 15) == SLOTS_COMMAND) {
+		/* New windows, at the air unit's IRQ 5 (timed as a width switch in
+		 * sync_receive below). Grounds not connected follow it too. */
+		unsigned life = (control[1] >> 4) | (control[2] & 1) << 4;
+		if (!control[4] || control[4] > AR_SWITCH_SLOTS || !fstamp.irq5[0]) { return; }
+		uint64_t base = fstamp.irq5[0];
+		if (fstamp.irq5[1] && timer_ticks() - base < 40000) { base = fstamp.irq5[1]; }
+		dev_slots.bitmap = (uint8_t)((1u << control[4]) - 1); dev_slots.due = 1; dev_slots.wrong = 0;
+		dev_slots.ticks = base + (uint64_t)life * receiver.search_frame_us * 40 - (uint64_t)receiver.search_frame_us * 60;
+		return;
+	}
+#endif
 	/* Runtime provisioning currently admits only mode0 and local position0.
 	 * Broader mode3/retransmission state ownership remains unintegrated. */
 	struct ar_phy_receive receive = {.slot=receiver.assigned_slot,.dev_state=receiver.dev_state};
@@ -1760,6 +1847,9 @@ int ar_rf_probe(void)
 	receive_operation = 0; host_prepared = 0;
 	command_state.cached_bank = 3; command_state.board_band = -1;
 	pins_configured = 0;
+#if AR_SLOTS
+	memset(&rc_uart, 0, sizeof rc_uart);
+#endif
 	/* Stock Ascent VRX application entry sets these two system-control bits
 	 * before baseband initialization (0x20abba); preserve all other bits. */
 	update(0x0a1060c8, 0, 3);
@@ -2179,6 +2269,12 @@ static void receive_event(void)
 	if (user == 10) {
 		if (!ap_role) { receiver.invalid_packets++; return; }
 		user = 0;
+#if AR_SLOTS
+		/* ... with several slots, the one whose header came last (as IRQ 14
+		 * reads it; its own poll may still be to come). */
+		uint32_t old = read32(BB + 0xbb0);
+		field(0xbb00701, 0); user = read32(BB + 0xf00) >> 9 & 15; if (user >= AR_SWITCH_SLOTS) { user = 0; } field(0xbb00701, (old >> 7) & 1);
+#endif
 	}
 	field(0xcec0004, user);
 	if (user < 8) {
@@ -2215,6 +2311,23 @@ static void receive_event(void)
 #endif
 }
 
+/* The uplink's first profile; the search frame is derived after it. */
+static void dev_uplink_profile(void)
+{
+	field(0xb000803, 0); field(0xb000c04, 3); field(0xb001002, 1);
+	field(0xa000010, (2234u * 10000 / 640 + 5) / 10);
+	if (receive_operation >= 72) {
+		(void)ar_tx_mcs_control(&tx_interleaver,AR_TX_MCS_INITIALIZE,0,0,
+			mcs_fch_keys,information.chip_profile,1,&tx_mcs_ops,NULL);
+		tx_mcs_info.current = tx_interleaver.users[0].mcs;
+	}
+#if AR_SLOTS
+	/* Stock's short uplink packet and window, as apply_frame_mode(2). */
+	uint32_t word = read32(BB + 0xb00) >> 12 & 15;
+	field(0xb001203, 1); field(0xa000010, SLOT_TICKS);
+	field(0xb000c04, word >= 3 ? word - 3 : word);
+#endif
+}
 static void dev_admit(const struct ar_dev_control *control)
 {
 	if (receive_operation < 54 || dev_active || receiver.acquisition_ready) { return; }
@@ -2230,11 +2343,11 @@ static void dev_admit(const struct ar_dev_control *control)
 	receiver.acquisition_ready = 1;
 	memcpy(receiver.accepted_peer, plan.peer, 4);
 	receiver.assigned_slot = 8; /* AP login has not assigned a slot. */
-	link_event(1, receiver.dev_state); receiver.dev_state = 1;
+	dev_link_event(1, receiver.dev_state); receiver.dev_state = 1;
 #ifdef AR_DEV_TRACE
 	if (!ap_trace.freeze_at) { ap_trace.freeze_at = ap_trace.head + 140; }
 #endif
-	ar_dev_tx_init(&dev_tx);
+	ar_dev_tx_init(&dev_tx); receiver.tx_owned = 0;
 	/* Mode-0 idle -> lock prerequisites (0x22d996/0x22d71c). This is a
 	 * bounded first transition, not the subsequent login/MCS state machine. */
 	field(0xb001602, plan.control_field_b00);
@@ -2252,6 +2365,10 @@ static void dev_admit(const struct ar_dev_control *control)
 		receiver.transition_status = (uint32_t)result;
 		return; /* TX remains held; no retry can falsely claim activation. */
 	}
+#if AR_SLOTS
+	/* Not the first time since the receiver was built. */
+	if (dev_watch.fresh) { dev_watch.fresh = 0; dev_uplink_profile(); }
+#endif
 	dev_active = 1;
 	if (automatic_recovery() && !(channel_monitor.users[8].flags & 1)) {
 		channel_monitor.users[8].flags = 3; channel_monitor.users[8].missed = 0;
@@ -2427,7 +2544,7 @@ static void dev_measure_eop(uint32_t status)
 		phy.sample[9] = policy_snr; phy.sample[10] = policy_snr >> 8; phy.sample[11] = (uint8_t)policy_errors;
 		uint32_t now_ms = (uint32_t)(sample_ticks / 40000);
 		if (bw_mcs_settling && (int32_t)(now_ms - bw_mcs_resume_ms) >= 0) { bw_mcs_settling = 0; }
-		if (bw_at_sweep || bw_settle_step || bw_mcs_settling) {
+		if (!dev_steers() || bw_at_sweep || bw_settle_step || bw_mcs_settling) {
 			/* Muting/restarting RX during a width change produces errors that
 			 * do not describe the settled link. Discard that sample window and
 			 * its pending direction; preserve any already-issued MCS request.
@@ -2488,8 +2605,209 @@ static void monitor_poll(uint64_t now_ms)
 	monitor_last_ms = now_ms;
 	(void)ar_channel_monitor_tick(&channel_monitor,&monitor_ops,NULL);
 }
+#if AR_SLOTS
+/* What our pilot, or the rule, has to tell the air unit: sent until its
+ * broadcast shows it was taken, given up after a while. */
+static struct { uint8_t action, sequence, next, answered, answered_valid, sent; uint32_t since_ms, sent_ms; } dev_ask;
+static uint32_t slot_now_ms(void) { return (uint32_t)(timer_ticks() / 40000); }   /* across restarts */
+/* The pilot wants a slot: to be measured, or to ask for control. */
+static struct { uint8_t wanted, was_on; uint32_t since_ms, attempt_ms, retry_ms, random; } dev_visit;
+static void dev_say(unsigned action, uint8_t sequence)
+{
+	dev_ask.action = (uint8_t)action; dev_ask.sequence = sequence; dev_ask.since_ms = slot_now_ms(); dev_ask.sent = 0;
+}
+static void dev_slot_answer(void)
+{
+	const struct ar_slot_report *r = &slot_info.report;
+	unsigned kind = dev_ask.action & 0x7f, own_slot = receiver.dev_state == 2 ? receiver.assigned_slot : NO_SLOT;
+	if (own_slot >= AR_SWITCH_SLOTS) { return; }
+	if (kind == AR_SLOT_REQUEST &&
+	    ((r->phase && r->asking == own_slot && r->sequence == dev_ask.sequence) ||
+	     (r->outcome && r->outcome_slot == own_slot && r->outcome_sequence == dev_ask.sequence))) { dev_ask.action = 0; }
+	if (kind >= AR_SLOT_CANCEL && ((r->phase != AR_SWITCH_ASKING && (r->phase != AR_SWITCH_CHECKING || kind == AR_SLOT_ACCEPT)) || r->sequence != dev_ask.sequence)) { dev_ask.action = 0; }
+	/* Asked of us and the pilot silent: in the last second the rule answers. */
+	if (r->phase != AR_SWITCH_ASKING) { dev_ask.answered_valid = 0; return; }
+	if (r->active != own_slot || r->asking == own_slot || r->asking >= AR_SWITCH_SLOTS || r->left > 10 ||
+	    (dev_ask.answered_valid && dev_ask.answered == r->sequence)) { return; }
+	const struct ar_slot_report_entry *own = &r->slots[own_slot], *other = &r->slots[r->asking];
+	struct ar_slot_hearing ours = {own->snr, own->samples, own->errors}, theirs = {other->snr, other->samples, other->errors};
+	dev_say((ar_slot_switch_prefers_other(ours, theirs, r->frames) ? AR_SLOT_ACCEPT : AR_SLOT_REFUSE) | AR_SLOT_AUTO, r->sequence);
+	dev_ask.answered = r->sequence; dev_ask.answered_valid = 1;
+}
+int ar_rf_host_slot_action(const uint8_t *data, size_t length)
+{
+	if (!data || length != 1 || data[0] < AR_SLOT_REQUEST || data[0] > AR_SLOT_VISIT) { return -22; }
+	if (ap_role || information.phase != AR_RF_RECEIVING) { return -95; }
+	const struct ar_slot_report *r = &slot_info.report;
+	unsigned fresh = slot_info.updates && read32(TIMER) - slot_info_ms < 1000u * 40000u;
+	/* Either pilot can still call it off while the new ground is checked. */
+	unsigned asking = fresh && (r->phase == AR_SWITCH_ASKING || (r->phase == AR_SWITCH_CHECKING && data[0] != AR_SLOT_ACCEPT));
+	unsigned own = receiver.dev_state == 2 ? receiver.assigned_slot : NO_SLOT;
+	if (data[0] == AR_SLOT_REQUEST || data[0] == AR_SLOT_VISIT) {
+		/* Not connected: into a free slot first, the request goes from there. */
+		if (!fresh || (data[0] == AR_SLOT_REQUEST && ((own != NO_SLOT && r->active == own) || r->phase))) { return -16; }
+		dev_visit.wanted = 1; dev_visit.since_ms = slot_now_ms();
+		if (data[0] == AR_SLOT_VISIT) { return 0; }
+		if (!dev_ask.next) { dev_ask.next = (uint8_t)(read32(TIMER) >> 8); }   /* not the last boot's */
+		dev_say(AR_SLOT_REQUEST, ++dev_ask.next); return 0;
+	}
+	if (data[0] == AR_SLOT_CANCEL) {
+		if (asking && r->asking == own) { dev_say(AR_SLOT_CANCEL, r->sequence); return 0; }
+		if (dev_ask.action == AR_SLOT_REQUEST) { dev_ask.action = 0; return 0; }
+		return -2;
+	}
+	if (!asking || r->active != own || r->asking == own) { return -2; }
+	dev_say(data[0], r->sequence); dev_ask.answered = r->sequence; dev_ask.answered_valid = 1;
+	return 0;
+}
+static unsigned dev_rc_allowed(void)
+{
+	const struct ar_slot_report *r = &slot_info.report;
+	if (receiver.dev_state != 2) { dev_rc.on = 0; }
+	else if (dev_steers() || dev_ask.action == AR_SLOT_REQUEST || (r->phase && r->asking == receiver.assigned_slot)) { dev_rc.on = 1; }
+	else if (r->phase != AR_SWITCH_TRIAL) { dev_rc.on = 0; }   /* in the trial: as before, to take it back */
+	return dev_rc.on;
+}
+/* The command due in this uplink packet, or 0: every fourth while something
+ * is to be said, and how we hear the air unit four times a second. */
+static size_t dev_slot_command(uint8_t out[4 + AR_SLOT_COMMAND_BYTES])
+{
+	uint32_t now = slot_now_ms();
+	if (dev_ask.action && now - dev_ask.since_ms > ((dev_ask.action == AR_SLOT_REQUEST) ? 10000u : 2000u)) { dev_ask.action = 0; }
+	if (!(dev_ask.action && !(dev_ask.sent++ & 3)) && now - dev_ask.sent_ms < 250) { return 0; }
+	uint32_t snr = 0, lost = 0;
+	for (unsigned i = 0; i < quality_count; i++) { snr += quality_ring[i].snr; lost += quality_ring[i].errored; }
+	if (quality_count) { snr /= quality_count; lost = lost * 100 / quality_count; }
+	const uint8_t payload[AR_SLOT_COMMAND_BYTES] = {dev_ask.action, dev_ask.sequence, (uint8_t)snr, (uint8_t)(snr >> 8), (uint8_t)lost};
+	dev_ask.sent_ms = now;
+	return ar_dev_command_encode(out, 4 + AR_SLOT_COMMAND_BYTES, AR_SLOT_COMMAND, payload, sizeof payload) ? 0 : 4 + AR_SLOT_COMMAND_BYTES;
+}
+/* Take the air unit's numbers from its broadcast. */
+static unsigned dev_slot_report(const struct ar_dev_control *control)
+{
+	unsigned ours = !memcmp(control->peer, dev_config.configured_peer, 4);
+	for (unsigned i = 0; i < dev_config.candidate_count; i++) { ours |= !memcmp(control->peer, dev_candidates[i], 4); }
+	unsigned steered = dev_steers();
+	if (!ours || ar_slot_report_decode(control, &slot_info.report)) { return ours; }
+	/* The message about somebody else's control is not for us. */
+	if (memcmp(slot_info.report.to, dev_config.local, 4)) {
+		memset(slot_info.report.to, 0, 4);
+		slot_info.report.rc_faults = slot_info.report.rc_channel = slot_info.report.rc_difference = 0;
+	}
+	slot_info.updates++; slot_info_ms = read32(TIMER);
+	if (receive_operation >= 67 && dev_active && receiver.dev_state == 2 && dev_steers() != steered) {
+		dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), !steered));
+		if (steered) { ar_pwr_auto_reset(pwr_auto_context()); }
+	}
+	dev_slot_answer();
+	return 1;
+}
+/* A full control: follow its frame, and say whether to log in with it. A
+ * ground goes in by itself only if control is its own or nobody's yet; else
+ * it listens, silent, until its pilot wants a slot. */
+static unsigned dev_slots_hear(const struct ar_dev_control *control)
+{
+	static const uint8_t none[4];
+	if (!dev_slot_report(control) && !binding.enabled) { return 0; }
+	if (!binding.enabled && !dev_watch.on && control->receive_channel == dev_config.receive_channel) {
+		/* The receive settings of a link (dev_admit, AR_DEV_MCS_APPLY_BUFFER),
+		 * and no more searching, which undoes them. */
+		field(0xbf00002, 1); field(0xd081001, 0);
+		dev_watch.on = 1; dev_watch.starts++; dev_watch.heard = read32(TIMER);
+		memcpy(receiver.accepted_peer, control->peer, 4);
+		link_event(2, 0);
+	}
+	if (control->slot_bitmap == dev_config.slot_bitmap || !control->slot_bitmap) { dev_slots.wrong = 0; }
+	else if (!dev_slots.due && ++dev_slots.wrong >= 2) {
+		/* A change we missed. Twice: a packet built before one is no news. */
+		dev_slots.bitmap = control->slot_bitmap; dev_slots.due = 1; dev_slots.ticks = 0; dev_slots.wrong = 0;
+	}
+	if (binding.enabled) {   /* always slot 0's */
+		if (!dev_active && dev_config.own_slot && !dev_slots.due) { dev_slots.own = 0; dev_slots.due = 1; dev_slots.ticks = 0; }
+		return !dev_config.own_slot;
+	}
+	uint32_t now = slot_now_ms();
+	if (dev_active) { dev_visit.was_on |= receiver.dev_state == 2; return 0; }
+	receiver.acquisition_ready = 0;   /* a start that failed: again */
+	if (dev_visit.was_on) {
+		/* The visit is over, unless the link broke in a request. */
+		dev_visit.was_on = 0; dev_visit.since_ms = now; dev_visit.wanted = dev_ask.action == AR_SLOT_REQUEST;
+	}
+	if (dev_visit.wanted && now - dev_visit.since_ms > 15000) { dev_visit.wanted = 0; }
+	const uint8_t *owner = slot_info.report.owner;
+	if (!slot_info.updates || dev_slots.due || control->slot_bitmap != dev_config.slot_bitmap) { return 0; }
+	if (!dev_visit.wanted && memcmp(owner, none, 4) && memcmp(owner, dev_config.local, 4)) { return 0; }
+	if (dev_visit.retry_ms && (int32_t)(now - dev_visit.retry_ms) < 0) { return 0; }
+	unsigned slot = 0;
+	while (slot < AR_SWITCH_SLOTS && (!(control->slot_bitmap >> slot & 1) || (control->slots[slot] & 7) != 1)) { slot++; }
+	if (slot == AR_SWITCH_SLOTS) { return 0; }
+	if (slot != dev_config.own_slot) {   /* our window first: no packet may go in another's */
+		dev_slots.own = (uint8_t)slot; dev_slots.due = 1; dev_slots.ticks = 0; return 0;
+	}
+	dev_visit.attempt_ms = now;
+	return 1;
+}
+/* Logging in: several may try one free slot. The air unit's record names who
+ * got it, or nobody was understood: then silence for a random while. */
+static void dev_slots_login(const struct ar_dev_control *control)
+{
+	if (!dev_active || receiver.dev_state != 1 || binding.enabled) { return; }
+	uint32_t now = slot_now_ms();
+	if ((control->slots[dev_config.own_slot] & 7) == 1 && now - dev_visit.attempt_ms < 400) { return; }
+	if (!dev_visit.random) { dev_visit.random = read32(TIMER) ^ le32(dev_config.local) * 2654435761u; }
+	dev_visit.random = dev_visit.random * 1664525u + 1013904223u;
+	dev_visit.retry_ms = (now + 30 + (dev_visit.random >> 16) % 600) | 1;
+	dev_invalidate();
+}
+#endif
+static void dev_link_event(unsigned current, unsigned previous)
+{
+	if (!AR_SLOTS || binding.enabled) { link_event(current, previous); }
+}
+#if AR_SLOTS
+static void dev_watch_end(void)
+{
+	if (!dev_watch.on) { return; }
+	dev_watch.on = 0; link_event(0, 2);
+}
+static void dev_watch_poll(void)
+{
+	if (!dev_watch.on) { return; }
+	if (binding.enabled || read32(TIMER) - dev_watch.heard > DEV_WATCH_MS * 40000u) {
+		dev_watch_end();
+		/* In a slot, or on the way into one: all of it starts over. */
+		if (dev_active && !binding.enabled && automatic_recovery()) { recovery.fch_losses++; request_recovery(1); }
+		return;
+	}
+	/* The host sends as if linked. Without a slot that goes nowhere: kept, it
+	 * would go out as stale control at the next login. */
+	if (receiver.dev_state == 2 || !tx_peek_callback || !tx_commit_callback) { return; }
+	for (unsigned i = 0; i < 8; i++) {
+		uint8_t stale[132]; unsigned port = 0;
+		size_t length = tx_peek_callback(stale, sizeof stale, &port, tx_context);
+		if (!length || length > sizeof stale || !port || port > 4) { return; }
+		tx_commit_callback(port, length, tx_context);
+	}
+}
+#endif
 static void dev_invalidate(void)
 {
+#if AR_SLOTS
+	/* Out of the slot, but the broadcast is fine: only the transmitter stops
+	 * (dev_admit() sets it up again), the receiver is not rebuilt. */
+	if (dev_watch.on && !recovery.pending) {
+		field(0x8000201, 1); field(0xcf41501, 0);
+		dev_hop_abort();
+		if (phy_control.tx[1] & 15) { (void)ar_phy_control_cancel(&phy_control, &phy_ops, NULL); }
+		if (receive_operation >= 67) { dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), 0)); }
+		ar_pwr_auto_reset(pwr_auto_context()); dev_peer_power(0);
+		dev_watch.fresh = 1;
+		channel_monitor.users[8].flags &= (uint8_t)~1;
+		dev_active = 0; receiver.dev_state = 0; receiver.assigned_slot = 8; receiver.acquisition_ready = 0;
+		receiver.sync_ack_pending = 0; receiver.link_invalidations++;
+		return;
+	}
+#endif
 	if (automatic_recovery()) {
 		recovery.invalidations++; request_recovery(2); return;
 	}
@@ -2498,7 +2816,7 @@ static void dev_invalidate(void)
 	dev_peer_power(0);
 	ar_frame_stamp_reset(&fstamp); retry_link = 0;
 	field(0x8000201, 1); field(0xcf41501, 0);
-	link_event(0, receiver.dev_state);
+	dev_link_event(0, receiver.dev_state);
 	dev_active = 0; receiver.dev_state = 0; receiver.assigned_slot = 8; bw_state = 0; bw_info.requests = 0;
 	bw_due_code = 0;
 	receiver.sync_ack_pending = 0; receiver.link_invalidations++;
@@ -2519,6 +2837,9 @@ static void dev_observe_compact(const struct ar_mac_frame *frame)
 	int result = ar_dev_compact_decode(frame->outband, frame->outband_length, &compact);
 	receiver.last_dev_result = result;
 	if (result) { receiver.compact_invalid++; receiver.dev_control_invalid++; return; }
+#if AR_SLOTS
+	dev_watch.heard = read32(TIMER);
+#endif
 	receiver.compact_valid++; receiver.dev_control_valid++;
 	memcpy(receiver.last_compact, frame->outband, 6);
 	/* No address/channel fields exist in this form. Never use it for idle
@@ -2609,7 +2930,7 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 		receiver.login_extension_packets++;
 		receiver.last_login_elapsed_us = elapsed;
 	}
-	struct ar_dev_lock_context lock = {.selected_slot = 0,
+	struct ar_dev_lock_context lock = {.selected_slot = dev_config.own_slot,
 		.assigned_slot = receiver.assigned_slot, .token = receiver.dev_token,
 		.transmit_channel = dev_transmit_channel};
 	memcpy(lock.peer, receiver.accepted_peer, 4);
@@ -2618,7 +2939,8 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 	 * sessions rebuild after releasing this packet's owned view. */
 	if (receive_operation >= 59 && receiver.dev_state == 2) {
 		if (memcmp(control->peer, lock.peer, 4)) { return; }
-		if (control->mode || control->slot_bitmap != dev_config.slot_bitmap ||
+		/* With several slots other windows than ours may come and go. */
+		if (control->mode || (!AR_SLOTS && control->slot_bitmap != dev_config.slot_bitmap) ||
 		    control->receive_channel != dev_config.receive_channel ||
 		    control->transmit_channel != dev_transmit_channel ||
 		    (control->slots[receiver.assigned_slot] >> 8) != receiver.dev_token ||
@@ -2647,7 +2969,7 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 	 * 0x232928 requires every remote-sync flag to have been applied before
 	 * setting completion. A zero flags byte needs only the four-byte CRC ACK;
 	 * unknown/nonzero requests must not be acknowledged as executed. */
-	if (login.slot || login.sync[0]) { receiver.sync_unsupported++; return; }
+	if (login.slot != dev_config.own_slot || login.sync[0]) { receiver.sync_unsupported++; return; }
 	if (login.ap_state != 2) { return; }
 	uint8_t check = 0;
 	for (unsigned i = 0; i < 4; i++) { check = ar_mac_crc8_step(check ^ login.sync[i]); }
@@ -2658,7 +2980,7 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 	 * via 0x2236e0 and CF4 bit21 via 0x22b98e(1). Operation75 publishes the
 	 * corresponding link transition to registered host observers. */
 	field(0xb4c0305, 1); field(0xcf41501, 1);
-	link_event(2, receiver.dev_state);
+	dev_link_event(2, receiver.dev_state);
 	receiver.dev_state = 2; receiver.connected_elapsed_us = elapsed;
 	if (dev_config.pairing) {
 		/* Original 0x22ef.. snapshots the peer and a fresh logical-user-8
@@ -2667,7 +2989,8 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 			(uint32_t)(elapsed_us() - phy.sample_elapsed_us) <= 200000 ? phy.sample : NULL;
 		ar_binding_complete(&binding, login.slot, receiver.accepted_peer, sample);
 	}
-	if (receive_operation >= 67) { dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), 1)); }
+	/* Only the ground in control steers the broadcast. */
+	if (receive_operation >= 67 && dev_steers()) { dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), 1)); }
 	ar_pwr_auto_reset(pwr_auto_context());
 	ar_frame_stamp_reset(&fstamp); retry_link = 0;
 }
@@ -2695,7 +3018,7 @@ static void dev_preencode(void)
 		receiver.tx_errors++; dev_tx_finish_segments(); return;
 	}
 	(void)ar_dev_tx_retire(&dev_tx, 1);
-	if (receive_operation >= 67) {
+	if (receive_operation >= 67 && dev_steers()) {
 		dev_mcs_apply(ar_dev_mcs_preencode(dev_mcs_context(),
 			elapsed_ms(), receiver.assigned_slot));
 	}
@@ -2710,14 +3033,42 @@ static void dev_preencode(void)
 	unsigned request = !receiver.sync_ack_pending && bw_request_pending && (receiver.last_tx_budget & ~7u) >= 33;
 	uint8_t stream[132]; unsigned port = 0;
 	size_t length = ack || request ? sizeof dev_sync_ack : 0;
-	size_t budget = receiver.last_tx_budget & ~7u;
+	size_t budget = receiver.last_tx_budget & ~7u, slot_length = 0;
+#if AR_SLOTS
+	size_t rc_length = 0;
+#endif
+#if AR_SLOTS
+	if (!receiver.sync_ack_pending && !request && receiver.dev_state == 2 && budget >= 28 + 4 + AR_SLOT_COMMAND_BYTES) {
+		length = slot_length = dev_slot_command(stream);
+	}
+#endif
 	/* Keep remote-sync ACK ahead of host streams even when its budget is
 	 * temporarily too small. The endpoint retains bytes on every skipped TX. */
 	if (!receiver.sync_ack_pending && !request && receive_operation >= 66 && receiver.dev_state == 2 &&
-	    receiver.assigned_slot == 0 && budget > 28 && tx_peek_callback && tx_commit_callback) {
+	    !slot_length && receiver.assigned_slot == dev_config.own_slot && budget > 28 && (AR_SLOTS || (tx_peek_callback && tx_commit_callback))) {
 		size_t capacity = budget - 28;
 		if (capacity > sizeof stream) { capacity = sizeof stream; }
+#if AR_SLOTS
+		/* The newest frame of the remote control goes first; every fourth
+		 * packet is the host's, should it have something to send. */
+		unsigned control = dev_rc_allowed() && rc_uart.in.frames != dev_rc.taken && capacity >= sizeof rc_uart.in.frame &&
+			elapsed_ms() - rc_uart.in.at_ms < 50;
+		unsigned own_control = rc_uart.in.valid && elapsed_ms() - rc_uart.in.at_ms < 1000;
+		for (unsigned i = 0; i < 8 && tx_peek_callback && tx_commit_callback && (!control || dev_rc.run >= 3); i++) {
+			length = tx_peek_callback(stream, capacity, &port, tx_context);
+			/* Control from the host: not before the request either, and
+			 * never mixed with the remote control's. */
+			if (!length || length > capacity || port != AR_SWITCH_CONTROL_PORT || (dev_rc_allowed() && !own_control)) { break; }
+			tx_commit_callback(port, length, tx_context); length = 0;
+		}
+		if (control && !length) {
+			rc_length = length = sizeof rc_uart.in.frame; port = AR_SWITCH_CONTROL_PORT;
+			memcpy(stream, rc_uart.in.frame, length);
+		}
+		dev_rc.run = rc_length ? (uint8_t)(dev_rc.run + 1) : 0;
+#else
 		length = tx_peek_callback(stream, capacity, &port, tx_context);
+#endif
 		if (!length) { port = 0; }
 		if (length > capacity || (length && (!port || port > 4))) {
 			receiver.tx_errors++; dev_tx_finish_segments(); return;
@@ -2732,6 +3083,9 @@ static void dev_preencode(void)
 	}
 	/* Original 0x237ca6 submits header then outband as distinct segments,
 	 * followed by its terminal mask pulse. Caches remain disabled. */
+#if defined AR_RF_SIMULATED && AR_SLOTS
+	ar_rf_test_ground_packet = packet->bytes;
+#endif
 	ar_cache_clean(packet->bytes, packet->length);
 	barrier();
 	field(0xd440020, (uint32_t)(uintptr_t)packet->bytes);
@@ -2750,7 +3104,7 @@ static void dev_preencode(void)
 		field(0xd400010, length); field(0xd401808, 4);
 	}
 	dev_tx_finish_segments();
-	if (length && !ack && !request) {
+	if (length && !ack && !request && !slot_length) {
 		if (!tx_payload_info.packets) {
 			tx_payload_info.first_length = packet->length;
 			memcpy(tx_payload_info.first_packet, packet->bytes, packet->length);
@@ -2759,6 +3113,10 @@ static void dev_preencode(void)
 		tx_payload_info.last_length = packet->length; tx_payload_info.last_port = port;
 		memset(tx_payload_info.last_packet, 0, sizeof tx_payload_info.last_packet);
 		memcpy(tx_payload_info.last_packet, packet->bytes, packet->length);
+#if AR_SLOTS
+		if (rc_length) { dev_rc.taken = rc_uart.in.frames; slot_info.rc.sent++; }
+		else
+#endif
 		tx_commit_callback(port, length, tx_context);
 	}
 	memcpy(receiver.last_tx_packet, packet->bytes, sizeof receiver.last_tx_packet);
@@ -2800,6 +3158,9 @@ static void receive_complete(void)
 		receiver.mac_valid_packets++;
 		capture_packet(receive_buffers[receive_head], receive_length, &frame);
 		if (ap_role) {
+#if AR_SLOTS
+			if (receive_user && receive_user < AR_SWITCH_SLOTS) { ap_slot_receive(receive_user, &frame); } else
+#endif
 			ap_receive(&frame);
 			receive_head = (receive_head + 1) & 3; receive_pending--;
 			return;
@@ -2836,15 +3197,22 @@ static void receive_complete(void)
 				memcpy(receiver.last_dev_peer, control.peer, 4);
 				memset(receiver.last_dev_control, 0, sizeof receiver.last_dev_control);
 				memcpy(receiver.last_dev_control, control.data, control.length);
+#if AR_SLOTS
+				if (dev_watch.on && !memcmp(control.peer, receiver.accepted_peer, 4)) { dev_watch.heard = read32(TIMER); }
+				if (dev_slots_hear(&control))
+#endif
 				dev_admit(&control);
 				dev_observe_lock(&control);
+#if AR_SLOTS
+				dev_slots_login(&control);
+#endif
 				forwarding_context_valid = !memcmp(control.peer, receiver.accepted_peer, 4);
 			}
 		}
 		/* Copy external payloads only after this frame's control can invalidate
 		 * the admitted context. Internal port 0 has its own command stream. */
-		if (receive_operation >= 63 && !recovery.pending && !result && forwarding_context_valid && dev_active && receiver.dev_state == 2 &&
-		    receiver.assigned_slot == 0 && payload_callback) {
+		if (receive_operation >= 63 && !recovery.pending && !result && forwarding_context_valid && payload_callback &&
+		    (dev_watching() || (dev_active && receiver.dev_state == 2 && receiver.assigned_slot == dev_config.own_slot))) {
 			for (unsigned i = 0; i < frame.descriptor_count; i++) {
 				struct ar_mac_payload payload;
 				if (!ar_mac_payload_at(&frame, i, &payload) && payload.port && payload.port < 5) {
@@ -2887,6 +3255,32 @@ static unsigned receive_settle(uint32_t limit_us)
 	}
 }
 
+#if AR_SLOTS
+/* At an IRQ 5, as apply_bandwidth(): both engines held, the new frame loaded,
+ * and the running sequence goes on with it. */
+static void dev_slots_apply(void)
+{
+	(void)receive_settle(RECEIVE_SETTLE_US);
+	if (receive_pending) { recovery.reset_deferred++; return; }   /* the next one */
+	int result = hold_engines();
+	if (result) { stop_receive(); (void)failure(result); return; }
+	if (dev_tx.owned) {
+		lifecycle.cancelled_tx += dev_tx.owned;
+		(void)ar_dev_tx_retire(&dev_tx, 0); receiver.tx_owned = 0;
+	}
+	if (dev_active || !(dev_slots.bitmap >> dev_slots.own & 1)) { dev_slots.own = dev_config.own_slot; }
+	if (!(dev_slots.bitmap >> dev_slots.own & 1)) {
+		/* Our window is gone, so is our link: nothing more from us. */
+		dev_slots.own = 0; if (dev_active) { dev_invalidate(); }
+	}
+	dev_slots.due = 0;
+	dev_config.slot_bitmap = dev_slots.bitmap; dev_config.own_slot = dev_slots.own;
+	result = build_commands();
+	release_engines();
+	if (result) { stop_receive(); (void)failure(result); return; }
+	receiver.search_frame_us = dev_frame_microseconds();
+}
+#endif
 /* ---- AP role (AP04 plan): the air unit's side of the link ------------------
  * The same frame as the DEV with the directions swapped (user 8 transmits the
  * broadcast, user 0 receives the ground's slot); ap.c decides what goes in
@@ -2894,12 +3288,94 @@ static unsigned receive_settle(uint32_t limit_us)
 static struct ar_ap ap_link;
 static struct ar_rf_ap_info ap_info = {.version = 1};
 static uint8_t ap_mac_sequence, ap_identity_hash, ap_init_mcs = 2;
+#if AR_SLOTS
+static struct ar_dev_stream ap_slot_streams[AR_SWITCH_SLOTS];   /* [0] unused: dev_stream */
+static struct ar_slot_quality slot_quality[AR_SLOT_REPORT_SLOTS];
+static struct ar_slot_switch ap_switch;  /* whose control counts */
+static struct ar_rc ap_rc[AR_SWITCH_SLOTS];   /* each ground's SBUS */
+static unsigned ap_was_on;
+/* Every slot serves slot 0's grounds on its channel; binding stays slot 0's. */
+static void ap_slots_follow(void)
+{
+	struct ar_ap_config config = ap_link.config;
+	config.pairing = 0;
+	for (unsigned i = 1; i < AR_SWITCH_SLOTS; i++) {
+		if (memcmp(&config, &ap_slots[i]->config, sizeof config)) { ar_ap_configure(ap_slots[i], &config); }
+	}
+}
+/* Windows needed: up to the last slot in use, and one that is free. */
+static unsigned ap_windows_wanted(void)
+{
+	unsigned count = 0, free = AR_SWITCH_SLOTS;
+	for (unsigned i = 0; i < AR_SWITCH_SLOTS; i++) {
+		if (ap_slots[i]->state != AR_AP_IDLE) { count = i + 1; }
+		if (ap_slots[i]->state != AR_AP_CONNECTED && free == AR_SWITCH_SLOTS) { free = i; }
+	}
+	if (free < AR_SWITCH_SLOTS && free + 1 > count) { count = free + 1; }
+	return count;
+}
+static void ap_slot_command(unsigned slot, const uint8_t *envelope, size_t length)
+{
+	if (length < 4 + AR_SLOT_COMMAND_BYTES || envelope[1] != AR_SLOT_COMMAND || envelope[2] != AR_SLOT_COMMAND_BYTES) { return; }
+	const uint8_t *p = envelope + 4;
+	slot_quality[slot].down_snr = (uint16_t)(p[2] | p[3] << 8); slot_quality[slot].down_lost = p[4];
+	if (p[0]) { ar_slot_switch_message(&ap_switch, ap_slots, slot, p[0], p[1], elapsed_ms()); }
+}
+/* A connected ground's packet: note it, and pass its data to the host and the
+ * control output only if it is the active one's. */
+static void ap_slot_packet(unsigned slot, const struct ar_mac_frame *frame)
+{
+	unsigned control = 0;
+	for (unsigned i = 0; i < frame->descriptor_count; i++) {
+		struct ar_mac_payload payload;
+		if (ar_mac_payload_at(frame, i, &payload) || !payload.port || payload.port > 4 || !payload.length) { continue; }
+		if (payload.port == AR_SWITCH_CONTROL_PORT) {
+			uint32_t frames = ap_rc[slot].frames;
+			control = 1; ar_rc_feed(&ap_rc[slot], payload.data, payload.length, elapsed_ms());
+			/* To the flight controller: whole frames, of the one in control,
+			 * as they come. None come: the line is silent, failsafe is its. */
+			if (slot == ap_switch.active && ap_rc[slot].frames != frames) { ar_rc_uart_send(&rc_uart, ap_rc[slot].frame); }
+		}
+		if (slot == ap_switch.active && payload_callback) {
+			payload_callback(0, payload.port, payload.data, payload.length, payload_context);
+		}
+	}
+	ar_slot_switch_heard(&ap_switch, slot, control, elapsed_ms());
+}
+static void ap_slot_envelope(const uint8_t *envelope, size_t length, void *context)
+{
+	struct ar_ap *ap = context;
+	ap_slot_command(ap->slot, envelope, length);
+	ar_ap_command(ap, envelope, length, elapsed_ms());
+	ap->bandwidth_request = 0;
+}
+/* A packet in slot 1 to 7: its report, login ACK and messages; its data goes
+ * on only while it is the active one. */
+static void ap_slot_receive(unsigned slot, const struct ar_mac_frame *frame)
+{
+	struct ar_ap *ap = ap_slots[slot];
+	ap_info.guest_packets++;
+	if (frame->outband_length < 16 || slot >= ap_windows) { return; }
+	(void)ar_ap_report(ap, frame->outband, frame->outband_length, elapsed_ms());
+	if (memcmp(frame->outband + 8, ap->ground, 4)) { return; }
+	for (unsigned i = 0; i < frame->descriptor_count; i++) {
+		struct ar_mac_payload payload;
+		if (!ar_mac_payload_at(frame, i, &payload) && !payload.port) {
+			(void)ar_dev_stream_feed(&ap_slot_streams[slot], payload.data, payload.length, ap_slot_envelope, ap);
+		}
+	}
+	if (ap->state == AR_AP_CONNECTED) { ap_slot_packet(slot, frame); }
+}
+#endif
 #ifdef AR_ROLE_AP
 #define AP_TX_BUFFERS 6
 #define AP_TX_BYTES 12288
 #else
 #define AP_TX_BUFFERS 2
 #define AP_TX_BYTES 1024
+#endif
+#if defined(AR_RF_SIMULATED) && AR_SLOTS
+const uint8_t *ar_rf_test_air_packet;   /* whole, where the diagnostics keep 64 bytes */
 #endif
 static _Alignas(8) uint8_t ap_tx_buffers[AP_TX_BUFFERS][AP_TX_BYTES];
 static unsigned ap_tx_next;
@@ -2917,7 +3393,7 @@ static unsigned ap_tx_next;
 static struct { uint32_t length, budget; unsigned port, buffer; uint8_t valid; } ap_stage;
 static void ap_stage_poll(void)
 {
-	if (ap_link.state != AR_AP_CONNECTED || !tx_peek_at_callback || !tx_available_callback || ap_bw_quiet || ap_bw_prequiet) {
+	if (!ap_on() || !tx_peek_at_callback || !tx_available_callback || ap_bw_quiet || ap_bw_prequiet) {
 		ap_stage.valid = 0; return;
 	}
 	if (!ap_stage.valid || ap_stage.buffer != ap_tx_next) {
@@ -2942,6 +3418,22 @@ void ar_rf_note_host_stage(unsigned stage, uint32_t us)
 	if (us > ap_info.host_max[stage]) { ap_info.host_max[stage] = us; }
 	if (us > 200) { ap_info.host_slow[stage]++; }
 }
+#if AR_SLOTS
+const struct ar_rf_slot_info *ar_rf_slot_information(void)
+{
+	slot_info.air = ap_role;
+	if (ap_role) {
+		ar_slot_report_build(&slot_info.report, slot_quality, ap_slots, &ap_switch, elapsed_ms());
+		slot_info.age_ms = 0; slot_info.windows = ap_windows;
+	} else { slot_info.age_ms = slot_info.updates ? (read32(TIMER) - slot_info_ms) / 40000 : UINT32_MAX;
+		slot_info.own_slot = receiver.dev_state == 2 ? receiver.assigned_slot : NO_SLOT;
+		slot_info.windows = (uint32_t)__builtin_popcount(dev_config.slot_bitmap); }
+	slot_info.rc.divisor = rc_uart.on ? rc_uart.divisor : 0; slot_info.rc.in = rc_uart.in.frames;
+	slot_info.rc.errors = rc_uart.errors; slot_info.rc.out = rc_uart.frames_out;
+	slot_info.rc.allowed = ap_role ? 0 : dev_rc_allowed();
+	return &slot_info;
+}
+#endif
 const struct ar_rf_ap_info *ar_rf_ap_information(void)
 {
 	ap_info.state = ap_link.state; ap_info.token = ap_link.token; ap_info.channel = ap_link.config.channel;
@@ -2954,6 +3446,12 @@ const struct ar_rf_ap_info *ar_rf_ap_information(void)
 	ap_info.connects = ap_link.connects; ap_info.drops = ap_link.drops;
 	ap_info.acks = ap_link.acks; ap_info.bad_acks = ap_link.bad_acks;
 	memcpy(ap_info.ground, ap_link.ground, 4);
+#if AR_SLOTS
+	ap_info.guest_state = ap_more[0].state; memcpy(ap_info.guest_ground, ap_more[0].ground, 4);
+	ap_info.guest_reports = ap_more[0].reports; ap_info.guest_logins = ap_more[0].logins;
+	ap_info.guest_connects = ap_more[0].connects; ap_info.guest_drops = ap_more[0].drops;
+	ap_info.guest_timeouts = ap_more[0].login_timeouts;
+#endif
 	ap_info.phase = information.phase; ap_info.error = information.error;
 	ap_info.irq_total = receiver.irq_total;
 	memcpy(ap_info.irq_counts, receiver.irq_counts, sizeof ap_info.irq_counts);
@@ -2974,6 +3472,9 @@ const struct ar_rf_ap_info *ar_rf_ap_information(void)
  * the ground to switch. Byte (8 + 2) & 3 of 0xb84 and the shared 0xb60 field. */
 static void ap_set_identity(uint8_t value)
 {
+	/* With slots, its own from the start: a ground joins while another is
+	 * connected, and cannot know whether one is. Binding still uses 0. */
+	if (AR_SLOTS && !binding.enabled) { value = ap_identity_hash; }
 	field(0xb841008, value); field(0xb601008, value);
 	ap_info.identity = value;
 }
@@ -3012,8 +3513,12 @@ static void ap_link_changed(unsigned previous)
 		 * AP clock for a minute - the host's latency figures fell back to an
 		 * estimate. */
 		phy_control.time_period_ms = 1000;
-		link_event(2, 0);
+		if (!AR_SLOTS) { link_event(2, 0); }   /* else ap_poll's, for both slots */
 	} else if (previous == AR_AP_CONNECTED || now == AR_AP_IDLE) {
+#if AR_SLOTS
+		/* Not new windows on their way out: every ground counts them down. */
+		if (!ap_windows_next)
+#endif
 		(void)ar_phy_control_cancel(&phy_control, &phy_ops, NULL);
 		ap_uplink_mcs_pending = 0; ap_chan_pending = 0; ap_identity_pending = 0; ap_chan_host_pending = 0;
 		ap_up_connect(0);
@@ -3041,8 +3546,8 @@ static void ap_link_changed(unsigned previous)
 		/* Automatic power: back to the host's maximum for the next link. */
 		ap_pwr_pending = 0;
 		if (ap_pwr_min < ap_pwr_max && power_level[8] != 0xff && power_level[8] != ap_pwr_max) { (void)apply_power(8, ap_pwr_max); }
-		ap_set_mcs(ap_init_mcs);
-		if (previous == AR_AP_CONNECTED) { link_event(0, 2); }
+		if (!ap_on()) { ap_set_mcs(ap_init_mcs); }
+		if (!AR_SLOTS && previous == AR_AP_CONNECTED) { link_event(0, 2); }
 	}
 }
 static void ap_command_received(const uint8_t *envelope, size_t length, void *context)
@@ -3050,6 +3555,9 @@ static void ap_command_received(const uint8_t *envelope, size_t length, void *co
 	(void)context;
 	unsigned previous = ap_link.state, request = ap_link.bandwidth_request;
 	ap_info.commands++;
+#if AR_SLOTS
+	ap_slot_command(0, envelope, length);
+#endif
 	ar_ap_command(&ap_link, envelope, length, elapsed_ms());
 	if (ap_link.bandwidth_request != request) { ap_info.bandwidth_requests++; }
 	ap_link_changed(previous);
@@ -3072,7 +3580,16 @@ static void ap_preencode(void)
 	if (user != 8) { ap_info.other_users++; dev_tx_finish_segments(); return; }
 	uint8_t *packet = ap_tx_buffers[ap_tx_next];
 	uint8_t control[200];
+#if AR_SLOTS
+	ap_slots_follow();
+	size_t control_length = ar_ap_slots_control(ap_slots, ap_windows, control, sizeof control);
+	struct ar_slot_report report;
+	ar_slot_report_build(&report, slot_quality, ap_slots, &ap_switch, elapsed_ms());
+	size_t space = budget > 12 ? (budget - 12) & ~3u : 0;
+	control_length = ar_slot_report_append(control, control_length, space < sizeof control ? space : sizeof control, &report, ap_link.sequence / AR_AP_SLOTS_FULL_EVERY);
+#else
 	size_t control_length = ar_ap_control(&ap_link, control, sizeof control);
+#endif
 	size_t aligned = (control_length + 3) & ~(size_t)3, header = 12;
 	if (!control_length || budget < header + aligned || budget > AP_TX_BYTES) {
 		ap_info.errors++; dev_tx_finish_segments(); return;
@@ -3082,7 +3599,7 @@ static void ap_preencode(void)
 	size_t length = 0; unsigned port = 0;
 	unsigned quiet = ap_bw_quiet || ap_bw_prequiet;
 	uint8_t *payload = packet + AP_PAYLOAD_AT;
-	if (ap_link.state == AR_AP_CONNECTED && tx_peek_callback && tx_commit_callback && !quiet) {
+	if (ap_on() && tx_peek_callback && tx_commit_callback && !quiet) {
 		size_t room = budget - header - aligned;
 		if (room > AP_TX_BYTES - AP_PAYLOAD_AT) { room = AP_TX_BYTES - AP_PAYLOAD_AT; }
 		size_t staged = 0;
@@ -3148,6 +3665,9 @@ static void ap_preencode(void)
 	ap_tx_next = (ap_tx_next + 1) % AP_TX_BUFFERS;
 	ap_info.packets++; ap_info.bytes += header + aligned + length;
 	memcpy(ap_info.last_packet, packet, sizeof ap_info.last_packet);
+#if defined(AR_RF_SIMULATED) && AR_SLOTS
+	ar_rf_test_air_packet = packet;
+#endif
 }
 /* What the ground sent up in its slot: its report, port-0 commands, and its
  * stream bytes for the host once connected. */
@@ -3160,15 +3680,25 @@ static void ap_receive(const struct ar_mac_frame *frame)
 		(void)ar_ap_report(&ap_link, frame->outband, frame->outband_length, elapsed_ms());
 	}
 	ap_link_changed(previous);
+#if AR_SLOTS
+	/* Only the connected ground's packet may carry commands or data. */
+	if (frame->outband_length < 16 || memcmp(frame->outband + 8, ap_link.ground, 4)) {
+		if (frame->descriptor_count) { ap_info.foreign_payloads++; }
+		return;
+	}
+#endif
 	for (unsigned i = 0; i < frame->descriptor_count; i++) {
 		struct ar_mac_payload payload;
 		if (ar_mac_payload_at(frame, i, &payload)) { continue; }
 		if (!payload.port) {
 			(void)ar_dev_stream_feed(&dev_stream, payload.data, payload.length, ap_command_received, NULL);
-		} else if (payload.port < 5 && ap_link.state == AR_AP_CONNECTED && payload_callback) {
+		} else if (!AR_SLOTS && payload.port < 5 && ap_link.state == AR_AP_CONNECTED && payload_callback) {
 			payload_callback(0, payload.port, payload.data, payload.length, payload_context);
 		}
 	}
+#if AR_SLOTS
+	if (ap_link.state == AR_AP_CONNECTED) { ap_slot_packet(0, frame); }
+#endif
 }
 /* The AP's radio set-up over what the DEV path left: values a stock 18.21.10
  * AP holds (register dumps of a linked stock AP on an air unit), less
@@ -3310,12 +3840,26 @@ static void ap_up_measure(uint32_t status)
 {
 	unsigned user = (status >> 20) & 15;
 	if (user == 8 || user == 9) { return; }   /* the AP receives only the ground's slot */
+#if AR_SLOTS
+	if (user && user < AR_SWITCH_SLOTS) {   /* each user's own words, as dev_measure_eop() */
+		uint32_t bank = read32(BB + 0xbb0);
+		field(0xbb00701, 0); uint32_t bad = read32(BB + 0xf08 + user * 4); field(0xbb00701, (bank >> 7) & 1);
+		bank = read32(BB + 0xc00);
+		field(0xc000701, 0); ap_info.guest_snr = read32(BB + 0xea0 + user * 8) & 0xffff; field(0xc000701, (bank >> 7) & 1);
+		ap_info.guest_samples++; ap_info.guest_errors += !!(bad & 0xffff);
+		ar_slot_quality_sample(&slot_quality[user], (uint16_t)ap_info.guest_snr, bad & 0xffff);
+		return;
+	}
+#endif
 	uint32_t old = read32(BB + 0xbb0);
 	field(0xbb00701, 0); uint32_t errors = read32(BB + 0xf08); field(0xbb00701, (old >> 7) & 1);
 	old = read32(BB + 0xc00);
 	field(0xc000701, 0); uint32_t snr = read32(BB + 0xea0); field(0xc000701, (old >> 7) & 1);
 	ap_info.uplink_samples++; ap_info.uplink_snr = (uint16_t)snr;
 	if ((uint16_t)errors) { ap_info.uplink_errors++; }
+#if AR_SLOTS
+	ar_slot_quality_sample(&slot_quality[0], (uint16_t)snr, (uint16_t)errors);
+#endif
 	if (ap_up_active()) {
 		ap_up_apply(ar_dev_mcs_sample(ap_up_context(), elapsed_ms(), (uint16_t)snr, (uint16_t)errors));
 	}
@@ -3376,6 +3920,7 @@ static int ap_channel_index(uint32_t frequency_khz)
 }
 static void ap_auto_channel(void)
 {
+	if (AR_SLOTS) { return; }   /* a hop would leave the guest behind */
 	uint32_t now = elapsed_ms();
 	if (ap_auto_hopping && now - ap_auto_hop_ms > 2000) { ap_auto_hopping = 0; ap_info.hop_kept++; }
 	/* The scan has ten rounds of every channel: the quietest work channel
@@ -3442,7 +3987,7 @@ static void ap_configure_radio(uint64_t pll, uint32_t frequency)
 #ifdef AR_AP_SHORT_FRAME
 		uint32_t rx = user == 0 ? 0x3cb0012a : user == 8 ? 0x3cb0a2ac : 0x3cb0a12b;
 #else
-		uint32_t rx = user == 8 ? 0x3cb0a2ac : 0x3cb0a12b;
+		uint32_t rx = user == 8 ? 0x3cb0a2ac : AR_SLOTS && user < 8 ? 0x3cb0012a : 0x3cb0a12b;
 #endif
 		uint32_t band = user == 8 ? 0x88cc0000 : user == 9 ? 0x22cc0000 : 0x28cc0000;
 		write32(BB + 0x9a0 + user * 8, rx);
@@ -3469,6 +4014,10 @@ static void ap_configure_radio(uint64_t pll, uint32_t frequency)
 	write32(BB + 0xa00, 0x0b320da3); write32(BB + 0xa10, 0x0b3207a3);
 #else
 	write32(BB + 0xa00, 0x0b320da3); write32(BB + 0xa10, 0x0b320da3);
+#endif
+#if AR_SLOTS
+	/* Each slot's receive window. */
+	for (unsigned offset = 0xa10; offset <= 0xa1c; offset += 4) { write32(BB + offset, SLOT_TICKS << 16 | SLOT_TICKS); }
 #endif
 	write32(BB + 0xa20, 0x400300ca); write32(BB + 0xa2c, 0x00000fff);
 	write32(BB + 0xa48, 0); write32(BB + 0xa68, 0x100a0931); write32(BB + 0xafc, 0x40020008);
@@ -3511,6 +4060,11 @@ static void ap_configure_radio(uint64_t pll, uint32_t frequency)
 	 * SET 8 {8, dBm} moves it); user 8 holds a DEV's receive values here. */
 	if (dev_power_index >= 9) { (void)apply_power(8, dev_power_index); }
 	ap_bw_code = 2; ap_bw_pending = 0; ap_info.bandwidth = 2; ap_info.broadcast_mcs = ap_init_mcs;
+#if AR_SLOTS
+	ap_frame_us = dev_frame_microseconds(); phy_control.frame_us = ap_frame_us; ap_info.frame_us = ap_frame_us;
+	/* Nothing is late before the last window's end. */
+	ap_rx_end_us = ap_windows * 1351 - 100 + 66;
+#endif
 }
 int ar_rf_ap_decoder_reset(void)
 {
@@ -3639,6 +4193,22 @@ static void ap_apply_frame_mode(unsigned mode)
 	ap_rx_end_us = (mode == 2 ? 1251 : 2234) + 66;
 	ap_info.frame_mode = mode; ap_info.frame_switches++; ap_info.frame_us = ap_frame_us;
 }
+#if AR_SLOTS
+/* At IRQ 5, like a width switch: the frame with its new last windows. */
+static void ap_windows_apply(unsigned count)
+{
+	ap_windows = count; ap_windows_next = 0; ap_windows_at_sweep = 0; ap_bw_prequiet = 0;
+	(void)hold_engines();
+	if (build_commands()) { ap_info.errors++; }
+	release_engines();
+	ap_frame_us = dev_frame_microseconds(); phy_control.frame_us = ap_frame_us; ap_info.frame_us = ap_frame_us;
+	ap_rx_end_us = ap_windows * 1351 - 100 + 66;
+	ap_info.frame_switches++;
+	/* The re-arm starts the block ids over (see ap_apply_bandwidth). */
+	if (ap_retx.phase && ap_link.state == AR_AP_CONNECTED) { field(0xb201e01, 0); ap_info.retx_enables++; }
+	ar_dev_retx_init(&ap_retx, ap_retx.threshold);
+}
+#endif
 /* A power request from the ground (command 8 sub-type 6), inside the
  * host's range; none without one. */
 static void ap_power_request(uint32_t word)
@@ -3658,6 +4228,9 @@ static void ap_phy_received(const uint8_t control[7])
 {
 	unsigned command = control[1] & 15, length = (control[2] >> 1) & 7;
 	ap_info.uplink_phy++;
+#if AR_SLOTS
+	if (ap_switch.active) { return; }   /* another slot steers the broadcast */
+#endif
 	if (command == 3 && length >= 2 && !control[3]) {
 		ap_info.mcs_requests++;
 		ap_set_mcs(control[4] & 0x3f);
@@ -3668,7 +4241,7 @@ static void ap_phy_received(const uint8_t control[7])
 	/* Command 4 [flags | slot 0, index lo, index hi], TTL 16: the ground
 	 * hops as its TTL runs out (at its next uplink header); the AP at the
 	 * IRQ 5 after the last one, or by a timer if that one is lost. */
-	if (command == 4 && length == 3 && (control[3] & 0xf0) && !(control[3] & 15)) {
+	if (!AR_SLOTS && command == 4 && length == 3 && (control[3] & 0xf0) && !(control[3] & 15)) {
 		unsigned index = control[4] | (unsigned)control[5] << 8;
 		unsigned life = control[1] >> 4 | (control[2] & 1) << 4;
 		ap_info.channel_requests++;
@@ -3688,7 +4261,7 @@ static void ap_phy_received(const uint8_t control[7])
 			ap_pwr_deadline_ms = elapsed_ms() + (life - 1) * ap_frame_us / 1000 + 4;
 		}
 	}
-	if (command == 8 && length == 4 && !(control[6] & 12) && !(control[3] & 15)) {
+	if (!AR_SLOTS && command == 8 && length == 4 && !(control[6] & 12) && !(control[3] & 15)) {
 		unsigned mode = control[3] >> 4 | (control[4] & 15) << 4;
 		unsigned life = control[1] >> 4 | (control[2] & 1) << 4;
 		ap_info.frame_requests++;
@@ -3713,6 +4286,9 @@ static void ap_command_done(unsigned command, const uint8_t *payload)
 		if (ap_up_active()) { ap_up_connect(1); } else { ap_uplink_mcs_pending = 1; }
 	}
 	/* Our command 4 expired: the ground hopped on its last TTL, we follow at IRQ 5. */
+#if AR_SLOTS
+	if (command == 8 && ap_windows_next) { ap_windows_at_sweep = ap_windows_next; }   /* IRQ 5 missed it */
+#endif
 	if (command == 4 && ap_chan_hop) { ap_chan_at_sweep = ap_chan_hop; ap_chan_hop = 0; }
 	/* Command 5 expired on both ends: the ground's receiver moves now. A
 	 * switch across 40 MHz has moved already, at the IRQ 5 after the TTL-1
@@ -3788,6 +4364,33 @@ static void ap_poll(void)
 	}
 	unsigned previous = ap_link.state;
 	if (ar_ap_poll(&ap_link, elapsed_ms())) { ap_link_changed(previous); }
+#if AR_SLOTS
+	for (unsigned i = 1; i < AR_SWITCH_SLOTS; i++) { (void)ar_ap_poll(ap_slots[i], elapsed_ms()); }
+	for (unsigned i = 0; i < AR_SWITCH_SLOTS; i++) { ar_slot_quality_poll(&slot_quality[i], ap_slots[i], elapsed_ms(), ap_frame_us); }
+	ap_link.bandwidth_request = 0; ap_frame_pending = 0; ap_chan_pending = 0;
+	for (unsigned i = 0; i < AR_SWITCH_SLOTS; i++) { if (ap_slots[i]->state != AR_AP_CONNECTED) { ap_rc[i].valid = ap_rc[i].used = 0; } }
+	struct ar_rc_check check = {0};
+	if (ap_switch.active < AR_SWITCH_SLOTS && ap_switch.slot < AR_SWITCH_SLOTS && ap_switch.active != ap_switch.slot) {
+		check = ar_rc_compare(&ap_rc[ap_switch.active], &ap_rc[ap_switch.slot], elapsed_ms());
+	}
+	ar_slot_switch_rc(&ap_switch, check, elapsed_ms());
+	if (ar_slot_switch_poll(&ap_switch, ap_slots, AR_GUEST_HOLD_MS, elapsed_ms())) { ap_pwr_pending = 0; }
+	/* One change of the frame at a time. With nobody connected there is
+	 * nobody to count down for. */
+	unsigned windows = ap_windows_wanted();
+	if (ap_windows_next || ap_windows_at_sweep) { }
+	else if (windows == ap_windows) { }
+	else if (!ap_on()) { ap_windows_at_sweep = windows; }
+	else {
+		const uint8_t word[4] = {SLOTS_COMMAND, (uint8_t)windows, 0, 0};
+		if (!ar_phy_control_enqueue(&phy_control, 8, SLOTS_COMMAND_LIFE, word, 4, &phy_ops, NULL)) { ap_windows_next = windows; ap_info.phy_sent++; }
+	}
+	/* The host sees one ground: linked while any slot is. */
+	if (ap_on() != ap_was_on) {
+		ap_was_on ^= 1; link_event(ap_was_on ? 2 : 0, ap_was_on ? 0 : 2);
+		if (!ap_was_on) { ap_set_mcs(ap_init_mcs); }
+	}
+#endif
 	/* Command 6 the login could not send (block busy): now that it is free. */
 	if (ap_identity_pending && ap_link.state == AR_AP_CONNECTED) {
 		const uint8_t identity[2] = {0x88, ap_identity_hash};
@@ -3831,7 +4434,7 @@ static void ap_poll(void)
 		}
 	}
 	if (ap_uplink_mcs_pending == 2 && elapsed_ms() - ap_uplink_mcs_ms >= AP_UPLINK_MCS_MS) {
-		(void)ar_phy_control_cancel(&phy_control, &phy_ops, NULL);
+		if (!AR_SLOTS || (phy_control.tx[1] & 15) == 3) { (void)ar_phy_control_cancel(&phy_control, &phy_ops, NULL); }
 		ap_uplink_mcs_pending = 0;
 	}
 	/* The ground's port-0 command 9 asks for a broadcast bandwidth: stock
@@ -3868,6 +4471,15 @@ int ar_rf_host_mcs_ceiling(const uint8_t *payload, size_t length)
  * (0x21acda) rounds each 640 ns duration separately before summing (0x21b008).
  * Prepare commands use 0x984; RX8, special user13 and TX0 use the other fields.
  * This does not implement the general stock frame interpreter. */
+/* Uplink windows in the frame besides the one counted from its register. */
+static uint32_t more_windows(void)
+{
+#if AR_SLOTS
+	return (ap_role ? ap_windows : (unsigned)__builtin_popcount(dev_config.slot_bitmap)) - 1;
+#else
+	return 0;
+#endif
+}
 static uint32_t dev_frame_microseconds(void)
 {
 	uint32_t prepare = ((read32(BB + 0x984) & 0xffff) * 640 + 500) / 1000;
@@ -3876,6 +4488,7 @@ static uint32_t dev_frame_microseconds(void)
 	uint32_t special = ((read32(BB + 0x980) & 0xffff) * 640 + 500) / 1000;
 	/* The ground's uplink slot: 0xa00 on a DEV, 0xa10 on an AP. */
 	uint32_t transmit = ((read32(BB + (ap_role ? 0xa10 : 0xa00)) & 0xffff) * 640 + 500) / 1000;
+	transmit += more_windows() * (prepare + (SLOT_TICKS * 640 + 500) / 1000);
 	return prepare * 3 + broadcast + special + transmit;
 }
 
@@ -3890,12 +4503,13 @@ const struct ar_rf_frame_info *ar_rf_frame_information(void)
 	/* The frame in 0.64 us ticks, its parts as dev_frame_microseconds adds them. */
 	const uint32_t window = read32(BB + 0x970);
 	info->frame_ticks = (read32(BB + 0x984) & 0xffff) * 3 + ((ap_role ? window : window >> 16) & 0xffff) +
-		(read32(BB + 0x980) & 0xffff) + (read32(BB + (ap_role ? 0xa10 : 0xa00)) & 0xffff);
+		(read32(BB + 0x980) & 0xffff) + (read32(BB + (ap_role ? 0xa10 : 0xa00)) & 0xffff) +
+		more_windows() * ((read32(BB + 0x984) & 0xffff) + SLOT_TICKS);
 	info->since_us = fstamp.irq5[0] ? (uint32_t)((timer_ticks() - fstamp.irq5[0]) / 40) : 0;
 	info->ap_us_lo = (uint32_t)us; info->ap_us_hi = 0;   /* modulo 2^32 */
 	info->taken = fstamp.taken; info->rejected = fstamp.rejected; info->residual_us = fstamp.residual_us;
 	info->width = ap_role ? ap_bw_code : bw_code;
-	info->frame_mode = ap_role ? ap_frame_mode : frame_mode;
+	info->frame_mode = AR_SLOTS ? 2 : ap_role ? ap_frame_mode : frame_mode;
 	info->sent = phy_control.stamps;
 	info->retries = ap_role ? ap_info.hop_retx_frames : retry_blocks;
 	info->retry_frame = retry_have ? retry_newest : 0;
@@ -3930,7 +4544,7 @@ int ar_rf_host_status(uint16_t users, uint8_t output[300])
 	if (!output) { return -22; }
 	if (receive_operation == 76 && !host_initialized) { return -11; }
 	if (receive_operation < 67 || information.phase < AR_RF_PSRAM || information.error ||
-	    !receiver.channel_count || dev_config.mode || dev_config.slot_bitmap != 1) { return -11; }
+	    !receiver.channel_count || dev_config.mode || (!AR_SLOTS && dev_config.slot_bitmap != 1)) { return -11; }
 	/* GET_STATUS 0x245de8: DEV role, mode0, no external sync, slot0.
 	 * Report the programmed frequency separately for each direction. */
 	memset(output, 0, 300);
@@ -3972,8 +4586,9 @@ int ar_rf_host_status(uint16_t users, uint8_t output[300])
 	for (unsigned slot = 0; slot < 8; slot++) {
 		output[252 + slot * 6] = 3; output[253 + slot * 6] = 25;
 	}
-	output[252] = information.phase == AR_RF_RECEIVING ? receiver.dev_state : 0;
-	if (information.phase == AR_RF_RECEIVING && dev_active && receiver.dev_state == 2 &&
+	output[252] = information.phase != AR_RF_RECEIVING ? 0 : dev_watching() ? 2 : receiver.dev_state;
+	if (output[252] == 2 && dev_watching() && !dev_steers()) { output[253] = dev_mcs.observed; }
+	else if (information.phase == AR_RF_RECEIVING && dev_active && receiver.dev_state == 2 &&
 	    dev_mcs.current < dev_mcs.config.count) {
 		output[253] = dev_mcs.config.rows[dev_mcs.current].mcs;
 	}
@@ -3987,6 +4602,14 @@ int ar_rf_host_status(uint16_t users, uint8_t output[300])
 		output[252] = information.phase == AR_RF_RECEIVING ? ap_link.state : 0;
 		output[253] = tx_interleaver.users[8].mcs;
 		memcpy(output + 254, ap_link.ground, 4);
+#if AR_SLOTS
+		const struct ar_ap *shown = &ap_link;
+		for (unsigned i = AR_SWITCH_SLOTS; i--;) { if (ap_slots[i]->state == AR_AP_CONNECTED) { shown = ap_slots[i]; } }
+		if (ap_switch.active < AR_SWITCH_SLOTS && ap_slots[ap_switch.active]->state == AR_AP_CONNECTED) { shown = ap_slots[ap_switch.active]; }
+		if (shown->state == AR_AP_CONNECTED && information.phase == AR_RF_RECEIVING) {
+			output[252] = AR_AP_CONNECTED; memcpy(output + 254, shown->ground, 4);
+		}
+#endif
 	}
 	return 0;
 }
@@ -4077,6 +4700,7 @@ static int ap_host_pairing(const uint8_t *data, size_t length)
 	unsigned previous = ap_link.state;
 	ar_ap_configure(&ap_link, &config);
 	ap_link_changed(previous);
+	if (AR_SLOTS && !ap_on()) { ap_set_identity(0); }
 	return 0;
 }
 
@@ -4171,6 +4795,7 @@ int ar_rf_host_candidates(const uint8_t *data, size_t length)
 		ar_ap_configure(&ap_link, &grounds); ap_link_changed(previous);
 		return 0;
 	}
+	guest_identity();
 	if (remove_peer) {
 		recovery.candidate_removals++;
 		if ((channel_monitor.users[8].flags & 3) == 3) { channel_monitor.users[8].flags |= 4; }
@@ -4263,6 +4888,18 @@ static int build_commands(void)
 	 * per slice radio->ground 5.13 -> 4.81 ms, capture->picture 19.55 ->
 	 * 18.82, blocks sent again 7.3% -> 4.7%. */
 	static const struct ar_command_descriptor ap_frame[] = {{0x0621,4},{0x358,0},{0x3413,0}};
+#if AR_SLOTS
+	struct ar_command_descriptor slotted[AR_SLOT_FRAME_MAX];
+	unsigned bitmap = ap_role ? (1u << ap_windows) - 1 : dev_config.slot_bitmap;
+	int count = ar_slot_frame_build(slotted, !ap_role, bitmap, dev_config.own_slot);
+	if (count < 0) { return count; }
+	if (!ap_role) {
+		/* The other windows are waited out. */
+		uint32_t wait = AR_SLOT_WAIT(SLOT_TICKS);
+		field(0x9880010, wait & 0xffff); field(0x98c1c04, wait >> 16);
+		receiver.search_frame_us = dev_frame_microseconds();
+	}
+#endif
 	struct ar_command_profile profiles[AR_COMMAND_USERS];
 	for (unsigned user = 0; user < AR_COMMAND_USERS; user++) {
 		uint32_t rx = read32(BB + 0x9a0 + user * 8);
@@ -4275,7 +4912,12 @@ static int build_commands(void)
 	}
 	memcpy(command_state.calibration[2],calibration,sizeof calibration);
 	command_state.valid_banks = 4; /* Only bank 2 is calibrated by this runtime. */
+#if AR_SLOTS
+	(void)frame; (void)ap_frame;
+	int result = ar_command_build(&command_program,slotted,(size_t)count,!ap_role,profiles,command_write,NULL);
+#else
 	int result = ar_command_build(&command_program,ap_role ? ap_frame : frame,3,!ap_role,profiles,command_write,NULL);
+#endif
 	commands_ready = !result;
 	if (!result) { tune_measurement(); }
 	return result;
@@ -4349,6 +4991,12 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 		dev_config.candidates = dev_candidates; dev_config.candidate_count = channels[20];
 		dev_config.receive_channel = index; dev_transmit_channel = index; dev_config.channel_count = count;
 		dev_config.slot_bitmap = 1;
+#if AR_SLOTS
+		/* A receiver rebuilt in flight keeps the frame it had. */
+		if (!(dev_slots.bitmap >> dev_slots.own & 1)) { dev_slots.own = 0; }
+		dev_config.slot_bitmap = dev_slots.bitmap; dev_config.own_slot = dev_slots.own; dev_config.any_slot = 1;
+		dev_slots.due = dev_slots.wrong = 0; dev_watch.fresh = 0;
+#endif
 		dev_status_a = channels[22]; dev_status_b = channels[23];
 		if (operation >= 58) { memcpy(tx_gain, channels + 24, 4); }
 		dev_power_index = operation >= 59 ? channels[28] : 0;
@@ -4660,13 +5308,7 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 		 * floor(((17/16 * (12+2)) + 3) * 2048/22.4) + 600 = 2234 us.
 		 * 0x22b40c rounds microseconds to 640 ns hardware counts.
 		 * Program before deriving search dwell; preserve the other slot. */
-		field(0xb000803, 0); field(0xb000c04, 3); field(0xb001002, 1);
-		field(0xa000010, (2234u * 10000 / 640 + 5) / 10);
-		if (operation >= 72) {
-			(void)ar_tx_mcs_control(&tx_interleaver,AR_TX_MCS_INITIALIZE,0,0,
-				mcs_fch_keys,information.chip_profile,1,&tx_mcs_ops,NULL);
-			tx_mcs_info.current = tx_interleaver.users[0].mcs;
-		}
+		dev_uplink_profile();
 		frame_mode = 0; frame_pending = 0; frame_want = 0;   /* a new link starts on the standard frame */
 		memset(&distance, 0, sizeof distance); memset(&distance_avg, 0, sizeof distance_avg);
 	}
@@ -4734,6 +5376,9 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 	}
 	field(0x8080f01, 1); /* Unused special-user TX disabled, as in stock DEV. */
 	if (ap_role) {
+#if AR_SLOTS
+		ap_windows = 1; ap_windows_next = ap_windows_at_sweep = 0;
+#endif
 		ap_identity_hash = identity_hash;
 		ap_configure_radio(pll, frequency);
 		struct ar_ap_config link = {.ground_count = 0, .channel = dev_config.receive_channel,
@@ -4741,6 +5386,14 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 		memcpy(link.local, dev_config.local, 4);
 		ar_ap_init(&ap_link, &link, (uint8_t)(read32(TIMER) | 1));
 		ar_dev_stream_init(&dev_stream);
+#if AR_SLOTS
+		for (unsigned i = 1; i < AR_SWITCH_SLOTS; i++) {
+			ar_ap_init(ap_slots[i], &link, (uint8_t)(ap_link.token + 32 * i)); ap_slots[i]->slot = (uint8_t)i;
+			ar_dev_stream_init(&ap_slot_streams[i]);
+		}
+		memset(ap_rc, 0, sizeof ap_rc); ar_slot_switch_init(&ap_switch); ap_was_on = 0;
+		memset(slot_quality, 0, sizeof slot_quality);
+#endif
 	}
 	if (operation == 76) {
 		int result = build_commands();
@@ -4753,8 +5406,21 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 	return start_prepared_receive();
 }
 
+/* With slots the broadcast always carries the AP's identity (ap_set_identity),
+ * not the 0 an unlinked AP sends and a searching ground listens with. Its hash is the XOR of the address, as at admission. */
+static void guest_identity(void)
+{
+	if (!AR_SLOTS || ap_role || dev_active || binding.enabled) { return; }
+	static const uint8_t none[4];
+	const uint8_t *peer = memcmp(dev_config.configured_peer, none, 4) || !dev_config.candidate_count ?
+		dev_config.configured_peer : dev_candidates[0];
+	uint8_t hash = peer[0] ^ peer[1] ^ peer[2] ^ peer[3];
+	field(0xde00008, hash); field(0xdf00008, hash);
+}
+
 static int start_prepared_receive(void)
 {
+	guest_identity();
 	if (automatic_recovery()) {
 		/* Retain the compared threshold/interval calculation; observation and
 		 * periodic state now belong to the complete channel monitor. */
@@ -4794,9 +5460,18 @@ static int start_prepared_receive(void)
 	return 0;
 }
 
+#if AR_SLOTS
+static uint32_t rc_read(uint32_t address) { return read32(address); }
+static void rc_write(uint32_t address, uint32_t value) { write32(address, value); }
+#endif
 void ar_rf_poll(void)
 {
 	if (information.phase != AR_RF_RECEIVING) { return; }
+#if AR_SLOTS
+	static const struct ar_rc_uart_ops rc_ops = {rc_read, rc_write};
+	if (!rc_uart.on && !rc_uart.divisor) { (void)ar_rc_uart_start(&rc_uart, &rc_ops); }
+	ar_rc_uart_poll(&rc_uart, &rc_ops, elapsed_us(), elapsed_ms());
+#endif
 	if (recovery.pending && automatic_recovery()) { recover_host(); return; }
 	adc_poll();
 	if (ap_role) {
@@ -4820,6 +5495,9 @@ void ar_rf_poll(void)
 	}
 	bandwidth_poll();
 	if (!ap_role) { distance_push(); }
+#if AR_SLOTS
+	if (!ap_role) { dev_watch_poll(); (void)dev_rc_allowed(); }
+#endif
 	if (receive_operation >= 68) {
 		uint32_t tick = read32(TIMER);
 		if (receiver.dev_state == 2) {
@@ -5103,6 +5781,15 @@ void ar_rf_poll(void)
 					    !(phy_control.tx[1] >> 4) && !(phy_control.tx[2] & 1)) {
 						ap_bw_at_sweep = 0x80 | ap_bw_pending;
 					}
+#if AR_SLOTS
+					/* New windows: counted down as a width, and the blocks the
+					 * re-arm flushes carry nothing either. */
+					if (ap_windows_next && (phy_control.tx[1] & 15) == 8 && (phy_control.tx[3] & 15) == SLOTS_COMMAND && !(phy_control.tx[2] & 1)) {
+						if ((phy_control.tx[1] >> 4) == 1) { ap_bw_prequiet = 1; }
+						if (!(phy_control.tx[1] >> 4)) { ap_windows_at_sweep = ap_windows_next; }
+					}
+					if (ap_windows_at_sweep) { (void)receive_settle(RECEIVE_SETTLE_US); }
+#endif
 					/* Each of these holds and flushes the engines. Not with a
 					 * receive DMA in flight: the flush can take its completion
 					 * with it, and a completion lost leaves the receive queue
@@ -5124,6 +5811,9 @@ void ar_rf_poll(void)
 							if (code != ap_bw_code) { ap_apply_bandwidth(code); }
 							else { ap_bw_prequiet = 0; ap_bw_quiet = 0; }   /* nothing to switch */
 						}
+#if AR_SLOTS
+						if (ap_windows_at_sweep) { ap_windows_apply(ap_windows_at_sweep); }
+#endif
 						if (ap_frame_at_sweep) {
 							unsigned mode = ap_frame_at_sweep & 7;
 							ap_frame_at_sweep = 0; ap_apply_frame_mode(mode);
@@ -5148,6 +5838,12 @@ void ar_rf_poll(void)
 							const uint8_t mark[] = {0xb9, (uint8_t)(3 - bw_trace_i5), (uint8_t)at, (uint8_t)(at >> 8)};
 							publish_event(2, mark, sizeof mark); bw_trace_i5--;
 						}
+					}
+#endif
+#if AR_SLOTS
+					if (dev_slots.due && fstamp.irq5[0] >= dev_slots.ticks) {
+						dev_slots_apply();
+						if (information.phase != AR_RF_RECEIVING) { return; }
 					}
 #endif
 					if (bw_due_code && fstamp.irq5[0] >= bw_due_ticks) {
@@ -5225,7 +5921,7 @@ void ar_rf_poll(void)
 				 * selects bank 7 of C00 with bit 0 clear and reads the four
 				 * per-chain SNR halfwords at EF0/EF4 (the "snr_chan" values
 				 * that feed its MCS policy through message 0x101). */
-				if (((command >> 16) & 0xd) == 0xc) {
+				if (((command >> 16) & 0xd) == 0xc && !(AR_SLOTS && (command >> 16 & 15) == 14)) {
 					uint32_t old = read32(BB + 0xc00);
 					field(0xc000701, 1); field(0xc000001, 0);
 					receiver.snr_words[0] = read32(BB + 0xef0);
@@ -5333,6 +6029,13 @@ void ar_rf_poll(void)
 								}
 								if (receive_operation >= 69 && (user == 8 || user == 9)) { sync_receive(control); }
 								if (ap_role && user == 0) { ap_phy_received(control); }
+#if AR_SLOTS
+								/* The wish of the ground in control, from another slot, for the broadcast's MCS. */
+								if (ap_role && user && user == ap_switch.active && (control[1] & 15) == 3 &&
+								    ((control[2] >> 1) & 7) >= 2 && control[3] == user) {
+									ap_info.mcs_requests++; ap_set_mcs(control[4] & 0x3f);
+								}
+#endif
 							}
 							else {
 								receiver.bad_control_headers++;
@@ -5467,7 +6170,7 @@ void ar_rf_poll(void)
 			 * DMA ownership and an admitted transition always prevent retuning. */
 			unsigned grace = search_candidate_seen &&
 				(uint32_t)(now - search_candidate_started) < 2 * receiver.search_frame_us * 40;
-			receiver.search_suspended = dev_active || receiver.acquisition_ready || receive_pending || grace;
+			receiver.search_suspended = dev_watching() || dev_active || receiver.acquisition_ready || receive_pending || grace;
 		} else {
 			unsigned candidate_headers = receiver.fch_locked;
 			if (receive_operation == 51) { candidate_headers -= receiver.empty_control_headers; }
@@ -5565,7 +6268,10 @@ static void stop_receive(void)
 {
 	if (receive_operation >= 54) { field(0x8000201, 1); dev_active = 0; }
 	field(0x8000001, 1);
-	link_event(0, receiver.dev_state);
+	dev_link_event(0, receiver.dev_state);
+#if AR_SLOTS
+	dev_watch_end();
+#endif
 	receiver.monitor_elapsed_us = elapsed_us();
 	information.phase = AR_RF_PSRAM;
 	progress(0xa006, receiver.irq_total, receiver.packets, receiver.bytes);
@@ -6032,7 +6738,7 @@ int ar_rf_host_mcs(const uint8_t *in, size_t length, uint8_t out[8])
 	if (in[1] != 0) { return -6; }
 	memset(out, 0, 8);
 	unsigned linked = dev_active && receiver.dev_state == 2;
-	unsigned index = !linked ? 25 : in[0] ? dev_mcs.observed : tx_mcs_info.current;
+	unsigned index = !linked && !(in[0] && dev_watching()) ? 25 : in[0] ? dev_mcs.observed : tx_mcs_info.current;
 	unsigned width = in[0] ? bw_code : 2;
 	if (ap_role) {
 		/* An AP's TX is its broadcast (user 8). */
@@ -6053,7 +6759,7 @@ int ar_rf_host_link_info(const uint8_t *in, size_t length, uint8_t out[216])
 {
 	if (!in || length < 1) { return -22; }
 	memset(out, 0, 216);
-	if (!dev_active || !quality_count) { return -1; }
+	if ((!dev_active && !dev_watching()) || !quality_count) { return -1; }
 	uint32_t newest = quality_ring[(quality_head + 7) & 7].ms, now = (uint32_t)(elapsed_ticks() / 40000);
 	if (now - newest > 200) { return -1; }
 	uint32_t snr = 0, ga = 0, gb = 0, bad = 0;

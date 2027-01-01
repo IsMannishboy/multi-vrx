@@ -26,6 +26,9 @@ def main():
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument('host', type=vrx.validate_host)
+    slots = commands.add_parser('slots', help='Show or change which ground is in control (several-slot builds)')
+    slots.add_argument('host', type=vrx.validate_host)
+    slots.add_argument('action', nargs='?', choices=vrx.ACTIONS, help="visit: connect to be measured; request: ask for control; or the answer to a request")
     image = commands.add_parser('image', help='Build one firmware image from a board profile')
     image.add_argument('--profile', type=Path, required=True, help='Board profile C data')
     image.add_argument('--output', type=Path, required=True)
@@ -59,6 +62,8 @@ def main():
         subprocess.run([sys.executable, str(ROOT / 'tests/native.py')], check=True)
     elif args.command == 'status':
         print(json.dumps(vrx.check(args.host), indent=2))
+    elif args.command == 'slots':
+        print(json.dumps(vrx.slots(args.host, args.action), indent=2))
     else:
         {'run': vrx.run_vrx, 'stop': vrx.stop_vrx}[args.command](args.host)
 
